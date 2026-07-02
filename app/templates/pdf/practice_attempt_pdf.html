@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+    body {
+        font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+        color: #0F172A;
+        font-size: 10pt;
+        line-height: 1.5;
+        margin: 0.8cm 1.5cm 1.5cm 1.5cm;
+    }
+    
+    .header-banner {
+        background-color: #4F46E5;
+        padding: 10px 10px 5px 10px;
+        border-radius: 12px;
+        margin-bottom: 15px;
+        border: 1px solid transparent;
+    }
+    
+    .header-title {
+        color: #FFFFFF;
+        font-size: 15pt;
+        font-weight: bold;
+        margin: 0 0 0 0;
+    }
+    
+    .header-meta {
+        color: #CCFBF1;
+        font-size: 9pt;
+        margin: 0 0 12px 0;
+    }
+    
+    .meta-item {
+        margin-right: 15px;
+    }
+    
+    .summary-card {
+        background-color: #4F46E5;
+        border: 1px solid black;
+        border-radius: 8px;
+        padding: 12px 15px; 
+        margin-top: 15px;
+        overflow: hidden;
+        box-sizing: border-box;
+    }
+    
+    .summary-table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+        border: none;
+    }
+    
+    .summary-table tr,
+    .summary-table td {
+        border: none !important;
+        padding: 6px 0;
+        font-size: 9.5pt;
+        vertical-align: middle;
+    }
+    
+    .score-badge {
+        font-size: 14pt;
+        font-weight: bold;
+        color: #0F766E;
+        line-height: 1;
+    }
+    
+    .question-card {
+        page-break-inside: avoid;
+        border: 1px solid #E2E8F0;
+        border-radius: 12px;
+        padding: 15px;
+        margin-top: 40px;
+        margin-bottom: 5px;
+        background-color: #FFFFFF;
+    }
+    
+    .question-header {
+        border-bottom: 1px solid #F1F5F9;
+        padding-bottom: 8px;
+    }
+    
+    .question-number {
+        background-color: #EEF2FF;
+        color: #4F46E5;
+        font-weight: bold;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 9pt;
+        display: inline-block;
+    }
+    
+    .question-badge {
+        background-color: #F1F5F9;
+        color: #475569;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 8pt;
+        display: inline-block;
+        margin-left: 5px;
+    }
+    
+    .status-badge-correct {
+        background-color: #DCFCE7;
+        color: #15803D;
+        font-weight: bold;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 8pt;
+        display: inline-block;
+        margin-left: 5px;
+    }
+    
+    .status-badge-wrong {
+        background-color: #FEE2E2;
+        color: #B91C1C;
+        font-weight: bold;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 8pt;
+        display: inline-block;
+        margin-left: 5px;
+    }
+    
+    .question-text {
+        font-weight: bold;
+        font-size: 10.5pt;
+        color: #0F172A;
+        margin-top: 10px;
+        margin-bottom: 12px;
+    }
+    
+    /* Pilihan Ganda */
+    .option-list {
+        margin-top: 5px;
+        margin-bottom: 5px;
+    }
+    
+    .option-item {
+        margin-bottom: 5px;
+        padding: 4px 10px;
+        border: 1px solid #E2E8F0;
+        border-radius: 4px;
+        background-color: #F8FAFC;
+        line-height: 1.2;
+    }
+    
+    .option-correct {
+        background-color: #F0FDF4;
+        border-color: #22C55E;
+    }
+    
+    .option-wrong {
+        background-color: #FFF1F2;
+        border-color: #E11D48;
+    }
+    
+    .option-label {
+        font-weight: bold;
+        color: #4F46E5;
+        margin-right: 5px;
+        vertical-align: middle;
+    }
+    
+    .option-correct .option-label {
+        color: #16A34A;
+    }
+    
+    .option-wrong .option-label {
+        color: #E11D48;
+    }
+    
+    .option-text {
+        color: #334155;
+        vertical-align: middle;
+    }
+    
+    .option-correct .option-text {
+        color: #166534;
+        font-weight: bold;
+    }
+    
+    .option-indicator {
+        font-weight: bold;
+        float: right;
+    }
+    
+    /* Essay Answer */
+    .essay-answer-container {
+        border: 1px solid #E2E8F0;
+        background-color: #F8FAFC;
+        border-radius: 4px;
+        margin-bottom: 20px;
+        margin-top: 0;
+        padding: 12px;
+        box-sizing: border-box;
+        overflow: hidden;
+    }
+
+    .essay-title {
+        font-size: 8.5pt;
+        font-weight: bold;
+        margin: 0 0 6px 0;
+        color: #64748B;
+    }
+
+    .essay-content {
+        color: #334155;
+        font-size: 9.5pt;
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+        word-break: normal;
+        max-width: 100%;
+        display: block;
+    }
+
+    .essay-content p {
+        margin: 0;
+        white-space: inherit;
+    }
+
+    .essay-content p:last-child {
+        margin-bottom: 0;
+    }
+    
+    /* AI Feedback Box */
+    .feedback-box {
+        border-left: 3px solid #F59E0B;
+        background-color: #FFFBEB;
+        padding: 10px 12px;
+        border-radius: 0 4px 4px 0;
+        margin-bottom: 12px;
+    }
+    
+    .feedback-title {
+        font-size: 9pt;
+        font-weight: bold;
+        color: #B45309;
+        margin-bottom: 5px;
+        margin-top: 5px
+    }
+    
+    .feedback-content {
+        color: #78350F;
+        font-size: 9pt;
+    }
+    
+    .feedback-content p, .explanation-content p {
+        margin: 0 0 6px 0;
+    }
+    
+    .feedback-content p:last-child, .explanation-content p:last-child {
+        margin-bottom: 0;
+    }
+    
+    /* Explanation Box */
+    .explanation-box {
+        border-left: 3px solid #3B82F6;
+        background-color: #EFF6FF;
+        padding: 10px 12px;
+        border-radius: 0 4px 4px 0;
+    }
+    
+    .explanation-title {
+        font-size: 9pt;
+        font-weight: bold;
+        color: #1D4ED8;
+        margin-bottom: 5px;
+        margin-top: 10px;
+    }
+    
+    .explanation-content {
+        color: #1E40AF;
+        font-size: 9pt;
+    }
+</style>
+</head>
+<body>
+
+    <div class="header-banner">
+        <h1 class="header-title">{{ title }}</h1>
+        <p class="header-meta">
+            <span class="meta-item"><strong>Nama Mahasiswa:</strong> {{ user_name }}</span> | 
+            <span class="meta-item"><strong>Selesai Pada:</strong> {{ completed_at }}</span>
+        </p>
+        
+        <div class="summary-card">
+            <table class="summary-table">
+                <tr>
+                    <td width="30%"><strong>Skor Akhir:</strong></td>
+                    <td width="25%" class="score-badge">{{ score }}</td>
+                    <td width="25%"><strong>Jawaban Benar:</strong></td>
+                    <td width="25%" style="color: #15803D; font-weight: bold;">{{ correct_count }} Soal</td>
+                </tr>
+                <tr>
+                    <td><strong>Total Soal:</strong></td>
+                    <td>{{ question_count }} Soal</td>
+                    <td><strong>Jawaban Salah:</strong></td>
+                    <td style="color: #B91C1C; font-weight: bold;">{{ wrong_count }} Soal</td>
+                </tr>
+            </table>
+        </div>
+    </div>
+
+    {% for ans in answers %}
+    <div class="question-card">
+        <div class="question-header">
+            <span class="question-number">Soal {{ ans.order_number }}</span>
+            <span class="question-badge">{{ ans.question_type_label }}</span>
+            <span class="question-badge">{{ ans.difficulty }}</span>
+            
+            {% if ans.question_type == 'MULTIPLE_CHOICE' %}
+                {% if ans.is_correct %}
+                    <span class="status-badge-correct">Benar</span>
+                {% else %}
+                    <span class="status-badge-wrong">Salah</span>
+                {% endif %}
+            {% else %}
+                {% if ans.score is not none %}
+                    {% if ans.score >= 70.0 %}
+                        <span class="status-badge-correct">Skor: {{ ans.score }}</span>
+                    {% else %}
+                        <span class="status-badge-wrong">Skor: {{ ans.score }}</span>
+                    {% endif %}
+                {% endif %}
+            {% endif %}
+        </div>
+        
+        <div class="question-text">
+            {{ ans.question_text }}
+        </div>
+        
+        {% if ans.question_type == 'MULTIPLE_CHOICE' %}
+            <div class="option-list">
+                {% for option in ans.options %}
+                    {% set is_selected = (option.id == ans.selected_option_id) %}
+                    {% set is_correct = option.is_correct %}
+                    
+                    {% set css_class = "option-item" %}
+                    {% if is_selected and is_correct %}
+                        {% set css_class = "option-item option-correct" %}
+                    {% elif is_selected and not is_correct %}
+                        {% set css_class = "option-item option-wrong" %}
+                    {% elif is_correct %}
+                        {% set css_class = "option-item option-correct" %}
+                    {% endif %}
+                    
+                    <div class="{{ css_class }}">
+                        <span class="option-label">{{ option.option_label }}.</span>
+                        <span class="option-text">{{ option.option_text }}</span>
+                        
+                        {% if is_selected and is_correct %}
+                            <span class="option-indicator" style="color: #15803D;">(Jawaban Anda - Benar ✓)</span>
+                        {% elif is_selected and not is_correct %}
+                            <span class="option-indicator" style="color: #B91C1C;">(Jawaban Anda - Salah ✗)</span>
+                        {% elif is_correct %}
+                            <span class="option-indicator" style="color: #15803D;">(Kunci Jawaban ✓)</span>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </div>
+        {% else %}
+            <div class="essay-answer-container">
+                <div class="essay-title">Jawaban Anda:</div>
+                <div class="essay-content">{{ ans.user_answer_essay or "-" }}</div>
+            </div>
+        {% endif %}
+        
+        {% if ans.ai_feedback %}
+            <div class="feedback-box">
+                <div class="feedback-title">Koreksi &amp; Umpan Balik AI:</div>
+                <div class="feedback-content">
+                    {{ ans.ai_feedback | safe }}
+                </div>
+            </div>
+        {% endif %}
+        
+        {% if ans.explanation %}
+            <div class="explanation-box">
+                <div class="explanation-title">Pembahasan &amp; Kunci Jawaban:</div>
+                <div class="explanation-content">
+                    {{ ans.explanation | safe }}
+                </div>
+            </div>
+        {% endif %}
+    </div>
+    {% endfor %}
+
+</body>
+</html>

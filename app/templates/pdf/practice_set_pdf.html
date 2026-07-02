@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+    body {
+        font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+        color: #0F172A;
+        font-size: 10pt;
+        line-height: 1.5;
+        margin: 0.8cm 1.5cm 1.5cm 1.5cm;
+    }
+    
+    .header-banner {
+        background-color: #4F46E5;
+        padding: 10px 10px 5px 10px;
+        border-radius: 12px;
+        margin-bottom: 15px;
+        border: 1px solid transparent;
+    }
+    
+    .header-title {
+        color: #FFFFFF;
+        font-size: 16pt;
+        font-weight: bold;
+        margin: 0 0 0 0;
+    }
+    
+    .header-meta {
+        color: #E0E7FF;
+        font-size: 9pt;
+        margin: 0;
+    }
+    
+    .meta-item {
+        margin-right: 15px;
+    }
+    
+    .question-card {
+        page-break-inside: avoid;
+        border: 1px solid #E2E8F0;
+        border-radius: 12px;
+        padding: 15px;
+        margin-bottom: 5px;
+        background-color: #FFFFFF;
+    }
+    
+    .question-header {
+        border-bottom: 1px solid #F1F5F9;
+        padding-bottom: 8px;
+    }
+    
+    .question-number {
+        background-color: #EEF2FF;
+        color: #4F46E5;
+        font-weight: bold;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 9pt;
+        display: inline-block;
+    }
+    
+    .question-badge {
+        background-color: #F1F5F9;
+        color: #475569;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 8pt;
+        display: inline-block;
+        margin-left: 5px;
+    }
+    
+    .question-text {
+        font-weight: bold;
+        font-size: 11pt;
+        color: #0F172A;
+        margin-top: 10px;
+        margin-bottom: 15px;
+    }
+    
+    /* Pilihan Ganda */
+    .option-list {
+        margin-top: 5px;
+        margin-bottom: 5px;
+    }
+    
+    .option-item {
+        margin-bottom: 5px;
+        padding: 4px 10px;
+        border: 1px solid #E2E8F0;
+        border-radius: 4px;
+        background-color: #F8FAFC;
+        line-height: 1.2;
+    }
+    
+    .option-checkbox {
+        width: 12px;
+        height: 12px;
+        border: 1px solid #CBD5E1;
+        border-radius: 3px;
+        display: inline-block;
+        margin-right: 8px;
+        vertical-align: middle;
+        background-color: #FFFFFF;
+    }
+    
+    .option-label {
+        font-weight: bold;
+        color: #4F46E5;
+        margin-right: 5px;  
+        vertical-align: middle;
+    }
+    
+    .option-text {
+        color: #334155;
+        vertical-align: middle;
+    }
+    
+    /* Essay Box */
+    .essay-box {
+        border: 1px dashed #CBD5E1;
+        background-color: #FAFAFA;
+        border-radius: 4px;
+        height: 250px;
+        margin-top: 10px;
+        padding: 10px;
+        line-height: 200px;
+        background-color: #FAFAFA;
+    }
+    
+    .essay-hint {
+        color: #FAFAFA;
+        font-size: 8pt;
+        font-style: italic;
+    }
+</style>
+</head>
+<body>
+
+    <div class="header-banner">
+        <h1 class="header-title">{{ title }}</h1>
+        <p class="header-meta">
+            <span class="meta-item"><strong>Jumlah Soal:</strong> {{ question_count }} Soal</span> | 
+            <span class="meta-item"><strong>Kesulitan:</strong> {{ difficulty }}</span> | 
+            <span class="meta-item"><strong>Format:</strong> Lembar Ujian Polosan</span>
+        </p>
+    </div>
+
+    {% for question in questions %}
+    <div class="question-card">
+        <div class="question-header">
+            <span class="question-number">Soal {{ question.order_number }}</span>
+            <span class="question-badge">{{ question.question_type_label }}</span>
+            <span class="question-badge">{{ question.difficulty }}</span>
+        </div>
+        
+        <div class="question-text">
+            {{ question.question_text }}
+        </div>
+        
+        {% if question.question_type == 'MULTIPLE_CHOICE' %}
+            <div class="option-list">
+                {% for option in question.options %}
+                <div class="option-item">
+                    <span class="option-checkbox"></span>
+                    <span class="option-label">{{ option.option_label }}.</span>
+                    <span class="option-text">{{ option.option_text }}</span>
+                </div>
+                {% endfor %}
+            </div>
+        {% else %}
+            <div class="essay-box">
+                <span class="essay-hint">a</span>
+            </div>
+        {% endif %}
+    </div>
+    {% endfor %}
+
+</body>
+</html>
