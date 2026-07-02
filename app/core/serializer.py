@@ -2,14 +2,64 @@ from datetime import date, datetime
 import re
 
 
-def serialize_data(data: dict) -> dict:
-  serialized = {}
-  for key, value in data.items():
-    if isinstance(value, (datetime, date)):
-      serialized[key] = str(value)
-    else:
-      serialized[key] = value
-  return serialized
+from tortoise.models import Model
+
+def serialize_data(data) -> any:
+  if isinstance(data, list):
+    return [serialize_data(item) for item in data]
+
+  if isinstance(data, Model):
+    serialized = {}
+    for field_name, field_obj in data._meta.fields_map.items():
+      # Check if field is relationship
+      class_name = field_obj.__class__.__name__
+      if class_name in ('ForeignKeyFieldInstance', 'OneToOneFieldInstance'):
+        private_attr = f"_{field_name}"
+        if hasattr(data, private_attr) and getattr(data, private_attr) is not None:
+          # Relation is loaded
+          val = getattr(data, private_attr)
+          serialized[field_name] = serialize_data(val)
+        else:
+          # Relation not loaded, store FK ID
+          id_attr = f"{field_name}_id"
+          if hasattr(data, id_attr):
+            serialized[id_attr] = getattr(data, id_attr)
+      elif class_name in ('BackwardFKRelation', 'BackwardOneToOneRelation', 'ManyToManyFieldInstance'):
+        # Skip backward relations by default
+        continue
+      else:
+        # Standard field
+        val = getattr(data, field_name)
+        if isinstance(val, (datetime, date)):
+          serialized[field_name] = str(val)
+        elif hasattr(val, '__str__') and val.__class__.__name__ == 'Decimal':
+          serialized[field_name] = float(val)
+        else:
+          serialized[field_name] = val
+    return serialized
+
+  if isinstance(data, dict):
+    serialized = {}
+    for key, value in data.items():
+      if isinstance(value, (datetime, date)):
+        serialized[key] = str(value)
+      elif isinstance(value, Model):
+        serialized[key] = serialize_data(value)
+      elif isinstance(value, list):
+        serialized[key] = [serialize_data(item) for item in value]
+      elif hasattr(value, '__str__') and value.__class__.__name__ == 'Decimal':
+        serialized[key] = float(value)
+      else:
+        serialized[key] = value
+    return serialized
+
+  if isinstance(data, (datetime, date)):
+    return str(data)
+
+  if hasattr(data, '__str__') and data.__class__.__name__ == 'Decimal':
+    return float(data)
+
+  return data
 
 
 def escape_raw_latex_json(content: str | None) -> str | None:

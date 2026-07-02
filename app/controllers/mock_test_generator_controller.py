@@ -152,15 +152,16 @@ async def generate_mock_test_from_ai(
         for idx, q in enumerate(questions):
           await TestQuestions.create(
             section=section,
+            question_type="MCQ",
             question_text=q.get("question_text", ""),
             passage_text=passage
             if idx == 0
-            else None,  # only store passage on the first question to avoid duplicate UI display, or store on all. (The workspace UI extracts from first question)
+            else None,  # only store passage on the first question to avoid duplicate UI display
             options={
               "choices": q.get("choices", []),
               "correct_answer": q.get("correct_answer", ""),
             },
-            order=idx + 1,
+            order_number=idx + 1,
           )
       elif sec_name == "LISTENING":
         listening_info = data.get("listening", {})
@@ -168,31 +169,33 @@ async def generate_mock_test_from_ai(
         for idx, q in enumerate(questions):
           await TestQuestions.create(
             section=section,
+            question_type="MCQ",
             question_text=q.get("question_text", ""),
-            # Use a placeholder mp3 file from the server
             media_url="/storage/listening_placeholder.mp3",
             options={
               "choices": q.get("choices", []),
               "correct_answer": q.get("correct_answer", ""),
             },
-            order=idx + 1,
+            order_number=idx + 1,
           )
       elif sec_name == "WRITING":
         writing_info = data.get("writing", {})
         await TestQuestions.create(
           section=section,
+          question_type="ESSAY",
           question_text=writing_info.get("question_text", "Describe the essay prompt."),
           sample_answer=writing_info.get("sample_answer", ""),
-          order=1,
+          order_number=1,
         )
       elif sec_name == "SPEAKING":
         speaking_info = data.get("speaking", {})
         await TestQuestions.create(
           section=section,
+          question_type="SPEAKING",
           question_text=speaking_info.get(
             "question_text", "Describe the cue card topic."
           ),
-          order=1,
+          order_number=1,
         )
 
     return mock_test

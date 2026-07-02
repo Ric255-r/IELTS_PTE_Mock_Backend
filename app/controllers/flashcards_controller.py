@@ -68,15 +68,7 @@ async def list_flashcard_decks(auth_user: JwtAuthorizationCredentials) -> dict:
       }
     )
 
-  active_jobs = (
-    await AIProcessingJobs.filter(
-      user_id=user_id,
-      job_type__in=["FLASHCARD_GENERATION", "SUMMARY_FLASHCARD_PIPELINE"],
-      status__in=["PENDING", "RUNNING"],
-    )
-    .prefetch_related("material")
-    .order_by("-created_at")
-  )
+  active_jobs = []
   material_ids_with_decks = {item["material_id"] for item in items}
 
   for job in active_jobs:
