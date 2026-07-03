@@ -33,6 +33,10 @@ from app.models.test_questions import TestQuestions
 from app.models.mock_test_attempts import MockTestAttempts
 from app.models.section_attempts import SectionAttempts
 from app.models.user_answers import UserAnswers
+from app.models.audio_sources import AudioSources
+from app.models.reading_passages import ReadingPassages
+from app.models.writing_tasks import WritingTasks
+from app.models.speaking_prompts import SpeakingPrompts
 
 __all__ = [
   "AuditLog",
@@ -68,4 +72,8 @@ __all__ = [
   "MockTestAttempts",
   "SectionAttempts",
   "UserAnswers",
+  "AudioSources",
+  "ReadingPassages",
+  "WritingTasks",
+  "SpeakingPrompts",
 ]
