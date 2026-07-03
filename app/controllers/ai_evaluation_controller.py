@@ -330,7 +330,8 @@ async def evaluate_speaking_async(user_answer_id: int, audio_path: str):
 
 async def calculate_overall_score(attempt_id: int):
   """
-  Menghitung total nilai rata-rata dari seluruh skill yang dikerjakan.
+  Menghitung skor section yang sudah tersedia tanpa menunggu semua koreksi AI.
+  Attempt tetap GRADING jika Writing/Speaking masih memiliki jawaban yang belum dinilai.
   """
   attempt = (
     await MockTestAttempts.filter(id=attempt_id)
@@ -341,8 +342,8 @@ async def calculate_overall_score(attempt_id: int):
     return
 
   section_scores = []
+  pending_ai_grading = False
 
-  # Hitung nilai per bagian (Listening, Reading, Writing, Speaking)
   for section_attempt in attempt.section_attempts:
     answers = section_attempt.answers
     if not answers:
@@ -351,18 +352,13 @@ async def calculate_overall_score(attempt_id: int):
     total_answers = len(answers)
 
     if section_attempt.section_type in ["READING", "LISTENING"]:
-      # Rule-based grading: persentase jawaban benar
       correct_count = sum(1 for ans in answers if ans.is_correct is True)
       raw_percent = (correct_count / total_answers) * 100 if total_answers > 0 else 0
 
-      # Map ke IELTS (0-9) atau PTE (10-90)
       if attempt.mock_test.test_type.upper() == "IELTS":
-        # Konversi 0-100% ke 0.0-9.0 band
-        # Sederhananya: percentage / 100 * 9, bulatkan ke terdekat 0.5
         score = round((raw_percent / 100 * 9) * 2) / 2
         section_attempt.score = Decimal(str(score))
-      else:  # PTE
-        # Konversi 0-100% ke 10-90 scale
+      else:
         score = 10 + (raw_percent / 100 * 80)
         section_attempt.score = Decimal(str(round(score)))
 
@@ -372,45 +368,51 @@ async def calculate_overall_score(attempt_id: int):
       section_attempt.status = "COMPLETED"
       await section_attempt.save()
       section_scores.append(section_attempt.score)
+      continue
 
-    elif section_attempt.section_type in ["WRITING", "SPEAKING"]:
-      # AI-based grading: rata-rata skor per soal esai/speaking
+    if section_attempt.section_type in ["WRITING", "SPEAKING"]:
       valid_scores = [ans.score for ans in answers if ans.score is not None]
+      if len(valid_scores) < len(answers):
+        pending_ai_grading = True
+        section_attempt.status = "IN_PROGRESS"
+        section_attempt.feedback = "Sebagian jawaban masih dinilai oleh AI."
+        await section_attempt.save()
+
       if valid_scores:
         avg_score = sum(valid_scores) / len(valid_scores)
-        # Bulatkan sesuai tipe tes
         if attempt.mock_test.test_type.upper() == "IELTS":
           avg_score = Decimal(str(round(float(avg_score) * 2) / 2))
-        else:  # PTE
+        else:
           avg_score = Decimal(str(round(float(avg_score))))
         section_attempt.score = avg_score
-        section_attempt.status = "COMPLETED"
-        section_attempt.feedback = "Selesai dinilai oleh AI."
+        if not pending_ai_grading:
+          section_attempt.status = "COMPLETED"
+          section_attempt.feedback = "Selesai dinilai oleh AI."
         await section_attempt.save()
         section_scores.append(section_attempt.score)
 
-  if section_scores:
-    overall = sum(section_scores) / len(section_scores)
-    if attempt.mock_test.test_type.upper() == "IELTS":
-      overall = Decimal(str(round(float(overall) * 2) / 2))
-    else:  # PTE
-      overall = Decimal(str(round(float(overall))))
+  if not section_scores:
+    return
 
-    attempt.overall_score = overall
+  overall = sum(section_scores) / len(section_scores)
+  if attempt.mock_test.test_type.upper() == "IELTS":
+    overall = Decimal(str(round(float(overall) * 2) / 2))
+  else:
+    overall = Decimal(str(round(float(overall))))
+
+  attempt.overall_score = overall
+  feedback_list = [f"- **Sesi {s.section_type}**: Skor {s.score}" for s in attempt.section_attempts]
+  attempt.ai_feedback = (
+    "Skor sementara berdasarkan bagian yang sudah dinilai:\n\n"
+    + "\n".join(feedback_list)
+  )
+
+  if pending_ai_grading:
+    attempt.status = "GRADING"
+  else:
     attempt.status = "COMPLETED"
-
-    # Buat feedback ringkasan gabungan
-    feedback_list = []
-    for s in attempt.section_attempts:
-      feedback_list.append(f"- **Sesi {s.section_type}**: Skor {s.score}")
-
-    attempt.ai_feedback = (
-      "Simulasi selesai. Berikut adalah ringkasan skor Anda:\n\n"
-      + "\n".join(feedback_list)
-    )
-
-    # Gunakan standard import untuk timezone datetime
     from datetime import datetime
 
     attempt.completed_at = datetime.now()
-    await attempt.save()
+
+  await attempt.save()

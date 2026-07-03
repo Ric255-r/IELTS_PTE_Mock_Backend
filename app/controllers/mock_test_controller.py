@@ -70,14 +70,28 @@ async def start_mock_test(
   # Susun payload data untuk dikirim ke frontend
   sections_data = []
   for sec in sections:
-    questions = await TestQuestions.filter(section_id=sec.id).order_by("order_number")
+    questions = await TestQuestions.filter(section_id=sec.id).prefetch_related("reading_passage", "audio_source", "writing_task", "speaking_prompt").order_by("order_number")
+    questions_data = []
+    for question in questions:
+      question_data = serialize_data(question)
+      if getattr(question, "reading_passage", None):
+        question_data["reading_passage"] = serialize_data(question.reading_passage)
+        question_data["passage_text"] = question.reading_passage.passage_text
+      if getattr(question, "audio_source", None):
+        question_data["audio_source"] = serialize_data(question.audio_source)
+      if getattr(question, "writing_task", None):
+        question_data["writing_task"] = serialize_data(question.writing_task)
+      if getattr(question, "speaking_prompt", None):
+        question_data["speaking_prompt"] = serialize_data(question.speaking_prompt)
+      questions_data.append(question_data)
+
     sections_data.append(
       {
         "id": sec.id,
         "section_type": sec.section_type,
         "instructions": sec.instructions,
         "duration_minutes": sec.duration_minutes,
-        "questions": serialize_data(questions),
+        "questions": questions_data,
       }
     )
 
@@ -225,22 +239,8 @@ async def finish_mock_test(
       s_att.status = "COMPLETED"
       await s_att.save()
 
-  # Periksa apakah ada jawaban esai/speaking yang masih dikoreksi AI
-  ungraded_count = await UserAnswers.filter(
-    section_attempt__test_attempt_id=attempt.id,
-    score=None,
-    section_attempt__section_type__in=["WRITING", "SPEAKING"],
-  ).count()
-
-  if ungraded_count == 0:
-    # Jika semua penilaian AI selesai, langsung kalkulasi nilai keseluruhan
-    await calculate_overall_score(attempt.id)
-    # Ambil ulang record terbaru
-    attempt = await MockTestAttempts.get(id=attempt.id)
-  else:
-    # Jika masih ada AI yang menilai, ubah status attempt menjadi grading/evaluating
-    attempt.status = "GRADING"
-    await attempt.save()
+  await calculate_overall_score(attempt.id)
+  attempt = await MockTestAttempts.get(id=attempt.id)
 
   return {
     "status": "success",
@@ -255,9 +255,11 @@ async def get_mock_test_results(
   subject = token_subject(auth_user)
   user_id = subject.get("id")
 
+  await calculate_overall_score(attempt_id)
+
   attempt = (
     await MockTestAttempts.filter(id=attempt_id, user_id=user_id)
-    .prefetch_related("mock_test", "section_attempts__answers__question")
+    .prefetch_related("mock_test", "section_attempts__answers__question__reading_passage", "section_attempts__answers__question__audio_source", "section_attempts__answers__question__writing_task", "section_attempts__answers__question__speaking_prompt")
     .first()
   )
   if not attempt:
@@ -271,7 +273,7 @@ async def get_mock_test_results(
       answers_data.append(
         {
           "id": ans.id,
-          "question": serialize_data(ans.question),
+          "question": _serialize_result_question(ans.question),
           "user_answer_text": ans.user_answer_text,
           "user_audio_url": ans.user_audio_url,
           "is_correct": ans.is_correct,
@@ -293,3 +295,17 @@ async def get_mock_test_results(
     "status": "success",
     "data": {"attempt": serialize_data(attempt), "sections": results},
   }
+
+
+def _serialize_result_question(question: TestQuestions) -> dict:
+  question_data = serialize_data(question)
+  if getattr(question, "reading_passage", None):
+    question_data["reading_passage"] = serialize_data(question.reading_passage)
+    question_data["passage_text"] = question.reading_passage.passage_text
+  if getattr(question, "audio_source", None):
+    question_data["audio_source"] = serialize_data(question.audio_source)
+  if getattr(question, "writing_task", None):
+    question_data["writing_task"] = serialize_data(question.writing_task)
+  if getattr(question, "speaking_prompt", None):
+    question_data["speaking_prompt"] = serialize_data(question.speaking_prompt)
+  return question_data
