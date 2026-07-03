@@ -9,7 +9,7 @@ from openai import OpenAI, APIStatusError
 from app.core.config import (
   get_deepseek_api_key,
   get_deepseek_base_url,
-  get_deepseek_chat_model_flash,
+  get_deepseek_chat_model,
 )
 from app.core.deepseek_errors import raise_deepseek_http_exception
 from app.core.serializer import escape_raw_latex_json
@@ -18,6 +18,53 @@ from app.models import MockTestAttempts, UserAnswers
 # Kunci concurrency untuk AI
 AI_GRADING_CONCURRENCY = 3
 ai_grading_semaphore = asyncio.Semaphore(AI_GRADING_CONCURRENCY)
+
+IELTS_OBJECTIVE_BAND_TABLE: tuple[tuple[int, Decimal], ...] = (
+  (39, Decimal("9.0")),
+  (37, Decimal("8.5")),
+  (35, Decimal("8.0")),
+  (32, Decimal("7.5")),
+  (30, Decimal("7.0")),
+  (26, Decimal("6.5")),
+  (23, Decimal("6.0")),
+  (18, Decimal("5.5")),
+  (16, Decimal("5.0")),
+  (13, Decimal("4.5")),
+  (10, Decimal("4.0")),
+  (8, Decimal("3.5")),
+  (6, Decimal("3.0")),
+  (4, Decimal("2.5")),
+  (2, Decimal("2.0")),
+  (1, Decimal("1.0")),
+  (0, Decimal("0.0")),
+)
+
+
+def _scaled_correct_count(correct_count: int, total_answers: int, target_total: int = 40) -> int:
+  if total_answers <= 0:
+    return 0
+  return round((correct_count / total_answers) * target_total)
+
+
+def _ielts_objective_score(correct_count: int, total_answers: int) -> tuple[Decimal, int]:
+  scaled_correct = _scaled_correct_count(correct_count, total_answers)
+  for minimum_correct, band in IELTS_OBJECTIVE_BAND_TABLE:
+    if scaled_correct >= minimum_correct:
+      return band, scaled_correct
+  return Decimal("0.0"), scaled_correct
+
+
+def _pte_objective_score(correct_count: int, total_answers: int) -> Decimal:
+  if total_answers <= 0:
+    return Decimal("10")
+  raw_score = 10 + ((correct_count / total_answers) * 80)
+  return Decimal(str(round(raw_score)))
+
+
+def _normalize_overall_score(score: Decimal, test_type: str) -> Decimal:
+  if test_type.upper() == "IELTS":
+    return Decimal(str(round(float(score) * 2) / 2))
+  return Decimal(str(round(float(score))))
 
 
 def transcribe_audio(audio_path: str) -> str:
@@ -81,7 +128,7 @@ def _request_deepseek_grading(prompt: str) -> dict:
   client = OpenAI(api_key=api_key, base_url=get_deepseek_base_url())
   try:
     response = client.chat.completions.create(
-      model=get_deepseek_chat_model_flash(),
+      model=get_deepseek_chat_model(),
       messages=[
         {
           "role": "system",
@@ -330,8 +377,9 @@ async def evaluate_speaking_async(user_answer_id: int, audio_path: str):
 
 async def calculate_overall_score(attempt_id: int):
   """
-  Menghitung skor section yang sudah tersedia tanpa menunggu semua koreksi AI.
-  Attempt tetap GRADING jika Writing/Speaking masih memiliki jawaban yang belum dinilai.
+  Menghitung skor attempt user-only.
+  Reading/Listening dinilai otomatis, Writing/Speaking memakai hasil koreksi AI.
+  Attempt tetap GRADING selama masih ada jawaban subjektif yang belum selesai dinilai.
   """
   attempt = (
     await MockTestAttempts.filter(id=attempt_id)
@@ -341,11 +389,12 @@ async def calculate_overall_score(attempt_id: int):
   if not attempt:
     return
 
-  section_scores = []
+  test_type = attempt.mock_test.test_type.upper()
+  section_scores: list[Decimal] = []
   pending_ai_grading = False
 
   for section_attempt in attempt.section_attempts:
-    answers = section_attempt.answers
+    answers = list(section_attempt.answers)
     if not answers:
       continue
 
@@ -353,18 +402,21 @@ async def calculate_overall_score(attempt_id: int):
 
     if section_attempt.section_type in ["READING", "LISTENING"]:
       correct_count = sum(1 for ans in answers if ans.is_correct is True)
-      raw_percent = (correct_count / total_answers) * 100 if total_answers > 0 else 0
-
-      if attempt.mock_test.test_type.upper() == "IELTS":
-        score = round((raw_percent / 100 * 9) * 2) / 2
-        section_attempt.score = Decimal(str(score))
+      if test_type == "IELTS":
+        score, scaled_correct = _ielts_objective_score(correct_count, total_answers)
+        section_attempt.score = score
+        section_attempt.feedback = (
+          f"Benar {correct_count} dari {total_answers} soal. "
+          f"Estimasi konversi IELTS: {scaled_correct}/40 = band {score}."
+        )
       else:
-        score = 10 + (raw_percent / 100 * 80)
-        section_attempt.score = Decimal(str(round(score)))
+        score = _pte_objective_score(correct_count, total_answers)
+        section_attempt.score = score
+        section_attempt.feedback = (
+          f"Benar {correct_count} dari {total_answers} soal. "
+          f"Estimasi skor PTE objektif: {score}/90."
+        )
 
-      section_attempt.feedback = (
-        f"Menjawab dengan benar {correct_count} dari {total_answers} soal."
-      )
       section_attempt.status = "COMPLETED"
       await section_attempt.save()
       section_scores.append(section_attempt.score)
@@ -372,47 +424,46 @@ async def calculate_overall_score(attempt_id: int):
 
     if section_attempt.section_type in ["WRITING", "SPEAKING"]:
       valid_scores = [ans.score for ans in answers if ans.score is not None]
-      if len(valid_scores) < len(answers):
+      section_has_pending_ai = len(valid_scores) < total_answers
+
+      if section_has_pending_ai:
         pending_ai_grading = True
         section_attempt.status = "IN_PROGRESS"
         section_attempt.feedback = "Sebagian jawaban masih dinilai oleh AI."
-        await section_attempt.save()
 
       if valid_scores:
         avg_score = sum(valid_scores) / len(valid_scores)
-        if attempt.mock_test.test_type.upper() == "IELTS":
-          avg_score = Decimal(str(round(float(avg_score) * 2) / 2))
-        else:
-          avg_score = Decimal(str(round(float(avg_score))))
-        section_attempt.score = avg_score
-        if not pending_ai_grading:
+        section_attempt.score = _normalize_overall_score(avg_score, test_type)
+        if not section_has_pending_ai:
           section_attempt.status = "COMPLETED"
           section_attempt.feedback = "Selesai dinilai oleh AI."
-        await section_attempt.save()
+      else:
+        section_attempt.score = None
+
+      await section_attempt.save()
+      if section_attempt.score is not None:
         section_scores.append(section_attempt.score)
 
   if not section_scores:
     return
 
   overall = sum(section_scores) / len(section_scores)
-  if attempt.mock_test.test_type.upper() == "IELTS":
-    overall = Decimal(str(round(float(overall) * 2) / 2))
-  else:
-    overall = Decimal(str(round(float(overall))))
+  attempt.overall_score = _normalize_overall_score(overall, test_type)
 
-  attempt.overall_score = overall
-  feedback_list = [f"- **Sesi {s.section_type}**: Skor {s.score}" for s in attempt.section_attempts]
-  attempt.ai_feedback = (
-    "Skor sementara berdasarkan bagian yang sudah dinilai:\n\n"
-    + "\n".join(feedback_list)
-  )
+  feedback_list = []
+  for section_attempt in attempt.section_attempts:
+    score_label = section_attempt.score if section_attempt.score is not None else "menunggu AI"
+    feedback_list.append(f"- **Sesi {section_attempt.section_type}**: Skor {score_label}")
 
   if pending_ai_grading:
     attempt.status = "GRADING"
+    intro = "Skor sementara berdasarkan bagian yang sudah selesai dinilai:"
   else:
     attempt.status = "COMPLETED"
+    intro = "Seluruh bagian sudah selesai dinilai oleh sistem dan AI:"
     from datetime import datetime
 
     attempt.completed_at = datetime.now()
 
+  attempt.ai_feedback = intro + "\n\n" + "\n".join(feedback_list)
   await attempt.save()

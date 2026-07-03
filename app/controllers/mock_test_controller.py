@@ -1,7 +1,7 @@
 import os
 from uuid import uuid4
 from datetime import datetime
-from fastapi import HTTPException, UploadFile, BackgroundTasks
+from fastapi import HTTPException, UploadFile, BackgroundTasks, Request
 from fastapi_jwt import JwtAuthorizationCredentials
 
 from app.core.config import BASE_DIR
@@ -25,6 +25,37 @@ from pathlib import Path
 _SPEAKING_AUDIO_STORAGE = BASE_DIR / "storage" / "speaking_records"
 
 
+def _normalize_answer_value(value: object) -> str:
+  return " ".join(str(value or "").strip().lower().split())
+
+
+def _objective_answer_keys(question: TestQuestions) -> set[str]:
+  answer_keys: set[str] = set()
+  options = question.options or {}
+
+  for key in ("correct_answer", "answer", "answer_key"):
+    if options.get(key) is not None:
+      answer_keys.add(_normalize_answer_value(options.get(key)))
+
+  for key in ("correct_answers", "accepted_answers", "answer_keys"):
+    values = options.get(key)
+    if isinstance(values, list):
+      for value in values:
+        answer_keys.add(_normalize_answer_value(value))
+
+  if question.sample_answer:
+    answer_keys.add(_normalize_answer_value(question.sample_answer))
+
+  return {answer for answer in answer_keys if answer}
+
+
+def _is_objective_answer_correct(question: TestQuestions, user_answer_text: str | None) -> bool | None:
+  answer_keys = _objective_answer_keys(question)
+  if not answer_keys:
+    return None
+  return _normalize_answer_value(user_answer_text) in answer_keys
+
+
 async def get_available_mock_tests() -> dict:
   tests = await MockTests.filter(is_active=True).order_by("-id")
   return {"status": "success", "data": serialize_data(tests)}
@@ -42,7 +73,7 @@ async def get_user_mock_test_history(auth_user: JwtAuthorizationCredentials) -> 
 
 
 async def start_mock_test(
-  mock_test_id: int, auth_user: JwtAuthorizationCredentials
+  mock_test_id: int, auth_user: JwtAuthorizationCredentials, request: Request
 ) -> dict:
   subject = token_subject(auth_user)
   user_id = subject.get("id")
@@ -73,12 +104,13 @@ async def start_mock_test(
     questions = await TestQuestions.filter(section_id=sec.id).prefetch_related("reading_passage", "audio_source", "writing_task", "speaking_prompt").order_by("order_number")
     questions_data = []
     for question in questions:
-      question_data = serialize_data(question)
+      question_data = _serialize_question_for_client(question, request)
       if getattr(question, "reading_passage", None):
         question_data["reading_passage"] = serialize_data(question.reading_passage)
         question_data["passage_text"] = question.reading_passage.passage_text
       if getattr(question, "audio_source", None):
         question_data["audio_source"] = serialize_data(question.audio_source)
+        _normalize_media_fields(question_data["audio_source"], request)
       if getattr(question, "writing_task", None):
         question_data["writing_task"] = serialize_data(question.writing_task)
       if getattr(question, "speaking_prompt", None):
@@ -153,16 +185,8 @@ async def submit_question_answer(
   if question.section.section_type in ["LISTENING", "READING"]:
     answer.user_answer_text = user_answer_text
 
-    # Grading dasar otomatis jika kunci jawaban tersedia
-    if question.options and "correct_answer" in question.options:
-      correct = str(question.options.get("correct_answer")).strip().lower()
-      user_ans = str(user_answer_text).strip().lower()
-      answer.is_correct = correct == user_ans
-    elif question.sample_answer:
-      # Jika isian singkat, cocokkan dengan sample_answer
-      correct = str(question.sample_answer).strip().lower()
-      user_ans = str(user_answer_text).strip().lower()
-      answer.is_correct = correct == user_ans
+    # Grading objektif otomatis untuk Reading/Listening.
+    answer.is_correct = _is_objective_answer_correct(question, user_answer_text)
 
     await answer.save()
 
@@ -250,7 +274,7 @@ async def finish_mock_test(
 
 
 async def get_mock_test_results(
-  attempt_id: int, auth_user: JwtAuthorizationCredentials
+  attempt_id: int, auth_user: JwtAuthorizationCredentials, request: Request
 ) -> dict:
   subject = token_subject(auth_user)
   user_id = subject.get("id")
@@ -273,9 +297,9 @@ async def get_mock_test_results(
       answers_data.append(
         {
           "id": ans.id,
-          "question": _serialize_result_question(ans.question),
+          "question": _serialize_question_for_client(ans.question, request),
           "user_answer_text": ans.user_answer_text,
-          "user_audio_url": ans.user_audio_url,
+          "user_audio_url": _absolute_media_url(request, ans.user_audio_url),
           "is_correct": ans.is_correct,
           "score": ans.score,
           "ai_feedback": ans.ai_feedback,
@@ -297,15 +321,51 @@ async def get_mock_test_results(
   }
 
 
-def _serialize_result_question(question: TestQuestions) -> dict:
+def _serialize_question_for_client(question: TestQuestions, request: Request) -> dict:
   question_data = serialize_data(question)
+  _normalize_media_fields(question_data, request)
   if getattr(question, "reading_passage", None):
     question_data["reading_passage"] = serialize_data(question.reading_passage)
     question_data["passage_text"] = question.reading_passage.passage_text
   if getattr(question, "audio_source", None):
     question_data["audio_source"] = serialize_data(question.audio_source)
+    _normalize_media_fields(question_data["audio_source"], request)
   if getattr(question, "writing_task", None):
     question_data["writing_task"] = serialize_data(question.writing_task)
   if getattr(question, "speaking_prompt", None):
     question_data["speaking_prompt"] = serialize_data(question.speaking_prompt)
   return question_data
+
+
+def _normalize_media_fields(data: dict, request: Request) -> None:
+  for key in (
+    "media_url",
+    "audio_url",
+    "image_url",
+    "imageUrl",
+    "chart_image_url",
+    "visual_image_url",
+    "user_audio_url",
+  ):
+    if key in data:
+      data[key] = _absolute_media_url(request, data.get(key))
+
+  options = data.get("options")
+  if isinstance(options, dict):
+    _normalize_media_fields(options, request)
+
+  writing_task = data.get("writing_task")
+  if isinstance(writing_task, dict):
+    _normalize_media_fields(writing_task, request)
+
+
+def _absolute_media_url(request: Request, value: str | None) -> str | None:
+  if not value:
+    return value
+
+  raw_value = str(value).strip()
+  if raw_value.startswith("http://") or raw_value.startswith("https://"):
+    return raw_value
+
+  path = raw_value if raw_value.startswith("/") else f"/{raw_value}"
+  return str(request.base_url).rstrip("/") + path
