@@ -3,6 +3,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.schemas.ai.visual import VisualSpecDict
+
 
 class QuestionType(str, Enum):
   MCQ = "MCQ"
@@ -20,6 +22,7 @@ class AIQuestion(BaseModel):
   choices: list[str] | None = None
   correct_answer: str = Field(min_length=1)
   metadata: dict[str, Any] = Field(default_factory=dict)
+  visual_spec: VisualSpecDict | None = None
 
   @model_validator(mode="after")
   def validate_choices(self):
@@ -36,7 +39,7 @@ class ReadingPassagePayload(BaseModel):
   title: str = Field(min_length=4)
   topic: str = Field(min_length=3)
   passage_text: str = Field(min_length=3000)
-  questions: list[AIQuestion] = Field(min_length=7)
+  questions: list[AIQuestion] = Field(min_length=12, max_length=14)
 
   @field_validator("passage_text")
   @classmethod
@@ -53,17 +56,39 @@ class ReadingAIResponse(BaseModel):
   passages: list[ReadingPassagePayload] = Field(min_length=3, max_length=3)
 
   @model_validator(mode="after")
-  def validate_passage_numbers(self):
+  def validate_ielts_reading_structure(self):
     numbers = sorted(p.passage_number for p in self.passages)
     if numbers != [1, 2, 3]:
       raise ValueError("Reading response must contain Passage 1, Passage 2, and Passage 3")
+
+    question_count = sum(len(p.questions) for p in self.passages)
+    if question_count != 40:
+      raise ValueError("IELTS Academic Reading response must contain exactly 40 questions")
     return self
+
+
+class ListeningPartPayload(BaseModel):
+  part_number: int = Field(ge=1, le=4)
+  title: str = Field(min_length=4)
+  context: str = Field(min_length=10)
+  questions: list[AIQuestion] = Field(min_length=10, max_length=10)
 
 
 class ListeningAIResponse(BaseModel):
   section_title: str = Field(min_length=4)
   instructions: str = Field(min_length=10)
-  questions: list[AIQuestion] = Field(min_length=10)
+  parts: list[ListeningPartPayload] = Field(min_length=4, max_length=4)
+
+  @model_validator(mode="after")
+  def validate_ielts_listening_structure(self):
+    numbers = sorted(part.part_number for part in self.parts)
+    if numbers != [1, 2, 3, 4]:
+      raise ValueError("Listening response must contain Part 1, Part 2, Part 3, and Part 4")
+
+    question_count = sum(len(part.questions) for part in self.parts)
+    if question_count != 40:
+      raise ValueError("IELTS Listening response must contain exactly 40 questions")
+    return self
 
 
 class WritingTaskPayload(BaseModel):
@@ -71,6 +96,7 @@ class WritingTaskPayload(BaseModel):
   task_type: str = Field(min_length=3)
   prompt_text: str = Field(min_length=20)
   visual_description: str | None = None
+  visual_spec: VisualSpecDict | None = None
   model_answer: str = Field(min_length=100)
   word_limit: int = Field(ge=150, le=300)
 

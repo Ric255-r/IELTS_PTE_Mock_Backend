@@ -128,7 +128,7 @@ class GeneratedTTSAudioProvider(AudioProvider):
     if not duration_seconds:
       return 750
     estimated = int((duration_seconds / 60) * 135)
-    return max(500, min(1200, estimated))
+    return max(900, min(1800, estimated))
 
   def _estimate_duration_seconds(self, transcript: str) -> int:
     return max(60, int((len(transcript.split()) / 135) * 60))

@@ -22,6 +22,7 @@ from app.schemas.ai.mock_test_generation import (
 )
 from app.services.ai.service import AIService
 from app.services.audio import AudioRecommendationRequest, AudioRecommendationService
+from app.services.visuals import VisualRenderService
 
 SYSTEM_PROMPT = (
   "You are a senior IELTS and PTE Academic test designer. "
@@ -46,8 +47,9 @@ class BaseSectionGenerator:
   duration_minutes: int
   order_number: int
 
-  def __init__(self, ai_service: AIService) -> None:
+  def __init__(self, ai_service: AIService, visual_service: VisualRenderService | None = None) -> None:
     self.ai_service = ai_service
+    self.visual_service = visual_service or VisualRenderService()
 
   async def create_section(self, context: GenerationContext, instructions: str | None) -> TestSections:
     return await TestSections.create(
@@ -67,6 +69,28 @@ class BaseSectionGenerator:
       }
     return {"correct_answer": question.correct_answer, "metadata": question.metadata}
 
+  def _visual_spec_from_question(self, question: AIQuestion) -> dict[str, Any] | None:
+    if question.visual_spec:
+      return question.visual_spec
+    metadata_visual = question.metadata.get("visual_spec") if question.metadata else None
+    return metadata_visual if isinstance(metadata_visual, dict) else None
+
+  def _attach_visual_options(
+    self, options: dict[str, Any] | None, visual_spec: dict[str, Any] | None
+  ) -> dict[str, Any] | None:
+    if not visual_spec:
+      return options
+
+    merged_options = dict(options or {})
+    merged_options["visual_spec"] = visual_spec
+    try:
+      visual_url = self.visual_service.render_to_url(visual_spec)
+      if visual_url:
+        merged_options["visual_image_url"] = visual_url
+    except Exception as exc:
+      merged_options["visual_render_error"] = str(exc)
+    return merged_options
+
 
 class ReadingGenerator(BaseSectionGenerator):
   section_type = "READING"
@@ -82,6 +106,9 @@ class ReadingGenerator(BaseSectionGenerator):
       temperature=0.45,
     )
     section = await self.create_section(context, payload.instructions)
+    total_questions = sum(len(passage.questions) for passage in payload.passages)
+    max_visual_questions = total_questions // 4
+    rendered_visual_count = 0
     order_number = 1
     for passage in sorted(payload.passages, key=lambda item: item.passage_number):
       stored_passage = await ReadingPassages.create(
@@ -93,13 +120,19 @@ class ReadingGenerator(BaseSectionGenerator):
         word_count=len(passage.passage_text.split()),
       )
       for question in passage.questions:
+        options = self._question_options(question)
+        visual_spec = self._visual_spec_from_question(question)
+        if visual_spec and rendered_visual_count < max_visual_questions:
+          options = self._attach_visual_options(options, visual_spec)
+          if options and options.get("visual_image_url"):
+            rendered_visual_count += 1
         await TestQuestions.create(
           section=section,
           reading_passage=stored_passage,
           question_type=question.question_type.value,
           question_text=question.question_text,
           sample_answer=None if question.choices else question.correct_answer,
-          options=self._question_options(question),
+          options=options,
           order_number=order_number,
         )
         order_number += 1
@@ -119,7 +152,7 @@ class ListeningGenerator(BaseSectionGenerator):
     audio_source = await self.audio_service.recommend(
       AudioRecommendationRequest(
         topic=context.topic,
-        duration_seconds=420,
+        duration_seconds=900,
         difficulty=context.difficulty,
         language="en",
       )
@@ -142,17 +175,31 @@ class ListeningGenerator(BaseSectionGenerator):
       temperature=0.35,
     )
     section = await self.create_section(context, payload.instructions)
-    for index, question in enumerate(payload.questions, start=1):
-      await TestQuestions.create(
-        section=section,
-        audio_source=audio_source,
-        question_type=question.question_type.value,
-        question_text=question.question_text,
-        media_url=audio_source.audio_url,
-        sample_answer=None if question.choices else question.correct_answer,
-        options=self._question_options(question),
-        order_number=index,
-      )
+    order_number = 1
+    for listening_part in sorted(payload.parts, key=lambda item: item.part_number):
+      for question in listening_part.questions:
+        options = self._question_options(question) or {}
+        metadata = dict(options.get("metadata") or {})
+        metadata.update(
+          {
+            "part_number": listening_part.part_number,
+            "part_title": listening_part.title,
+            "part_context": listening_part.context,
+            "question_number": order_number,
+          }
+        )
+        options["metadata"] = metadata
+        await TestQuestions.create(
+          section=section,
+          audio_source=audio_source,
+          question_type=question.question_type.value,
+          question_text=question.question_text,
+          media_url=audio_source.audio_url,
+          sample_answer=None if question.choices else question.correct_answer,
+          options=options,
+          order_number=order_number,
+        )
+        order_number += 1
     return section
 
 
@@ -189,7 +236,9 @@ class WritingGenerator(BaseSectionGenerator):
         question_type="ESSAY",
         question_text=question_text,
         sample_answer=task.model_answer,
-        options={"task_type": task.task_type, "word_limit": task.word_limit},
+        options=self._attach_visual_options(
+          {"task_type": task.task_type, "word_limit": task.word_limit}, task.visual_spec
+        ),
         order_number=task.task_number,
       )
     return section
@@ -237,4 +286,9 @@ class SpeakingGenerator(BaseSectionGenerator):
         order_number=index,
       )
     return section
+
+
+
+
+
 
