@@ -1,8 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
-
-T = TypeVar("T")
+from typing import Any
 
 
 class RetryService:
@@ -10,7 +8,7 @@ class RetryService:
     self.max_attempts = max_attempts
     self.base_delay_seconds = base_delay_seconds
 
-  async def run(self, operation: Callable[[], Awaitable[T]]) -> T:
+  async def run(self, operation: Callable[[], Awaitable[Any]]) -> Any:
     last_error: Exception | None = None
     for attempt in range(1, self.max_attempts + 1):
       try:
