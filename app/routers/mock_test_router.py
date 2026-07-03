@@ -19,9 +19,10 @@ router = APIRouter(prefix="/mock-tests", tags=["Mock Tests"])
 async def generate_mock_test_route(
     test_type: str = "IELTS",
     difficulty: str = "MEDIUM",
+    topic: str | None = None,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await generate_mock_test_from_ai(test_type, difficulty)
+    return await generate_mock_test_from_ai(test_type, difficulty, topic)
 
 
 @router.get("")
@@ -77,3 +78,5 @@ async def get_mock_test_results_route(
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
     return await get_mock_test_results(attempt_id, auth_user)
+
+
