@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, File, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, File, UploadFile, Request
 from fastapi_jwt import JwtAuthorizationCredentials
 
 from app.dependencies import require_authenticated_user
@@ -40,9 +40,10 @@ async def get_user_mock_test_history_route(
 @router.post("/{id}/start")
 async def start_mock_test_route(
     id: int,
+    request: Request,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await start_mock_test(id, auth_user)
+    return await start_mock_test(id, auth_user, request)
 
 
 @router.post("/attempts/{attempt_id}/submit-answer")
@@ -75,8 +76,12 @@ async def finish_mock_test_route(
 @router.get("/attempts/{attempt_id}/results")
 async def get_mock_test_results_route(
     attempt_id: int,
+    request: Request,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await get_mock_test_results(attempt_id, auth_user)
+    return await get_mock_test_results(attempt_id, auth_user, request)
+
+
+
 
 
