@@ -1,4 +1,4 @@
-from app.models.audit_log import AuditLog
+﻿from app.models.audit_log import AuditLog
 from app.models.user import User
 from app.models.study_materials import (
   StudyMaterials,
@@ -31,6 +31,7 @@ from app.models.mock_tests import MockTests
 from app.models.test_sections import TestSections
 from app.models.test_questions import TestQuestions
 from app.models.mock_test_attempts import MockTestAttempts
+from app.models.mock_test_generation_jobs import MockTestGenerationJobs
 from app.models.section_attempts import SectionAttempts
 from app.models.user_answers import UserAnswers
 from app.models.audio_sources import AudioSources
@@ -70,6 +71,7 @@ __all__ = [
   "TestSections",
   "TestQuestions",
   "MockTestAttempts",
+  "MockTestGenerationJobs",
   "SectionAttempts",
   "UserAnswers",
   "AudioSources",

@@ -375,11 +375,70 @@ async def evaluate_speaking_async(user_answer_id: int, audio_path: str):
     await answer.save()
 
 
+def _build_attempt_feedback_summary(attempt: MockTestAttempts, test_type: str, pending_ai_grading: bool) -> str:
+  completed_intro = (
+    "Skor sementara berdasarkan bagian yang sudah selesai dinilai:"
+    if pending_ai_grading
+    else "Seluruh bagian sudah selesai dinilai oleh sistem dan AI:"
+  )
+  section_lines: list[str] = []
+  weak_sections: list[str] = []
+  strong_sections: list[str] = []
+  objective_gaps: list[str] = []
+
+  for section_attempt in attempt.section_attempts:
+    score_label = section_attempt.score if section_attempt.score is not None else "menunggu AI"
+    section_lines.append(f"- **Sesi {section_attempt.section_type}**: Skor {score_label}")
+    if section_attempt.score is None:
+      continue
+    score_value = float(section_attempt.score)
+    if test_type == "IELTS":
+      if score_value >= 7.0:
+        strong_sections.append(section_attempt.section_type)
+      elif score_value < 6.0:
+        weak_sections.append(section_attempt.section_type)
+    else:
+      if score_value >= 70:
+        strong_sections.append(section_attempt.section_type)
+      elif score_value < 58:
+        weak_sections.append(section_attempt.section_type)
+
+    objective_answers = [answer for answer in section_attempt.answers if answer.is_correct is not None]
+    if objective_answers:
+      wrong_count = sum(1 for answer in objective_answers if answer.is_correct is False)
+      if wrong_count:
+        objective_gaps.append(f"{section_attempt.section_type}: {wrong_count} jawaban objektif salah")
+
+  recommendation_lines = []
+  if weak_sections:
+    recommendation_lines.append(
+      "Prioritas latihan: " + ", ".join(weak_sections) + ". Fokus pada tipe soal dengan skor paling rendah terlebih dahulu."
+    )
+  if objective_gaps:
+    recommendation_lines.append("Review jawaban objektif: " + "; ".join(objective_gaps[:3]) + ".")
+  if strong_sections:
+    recommendation_lines.append(
+      "Kekuatan utama: " + ", ".join(strong_sections) + ". Pertahankan strategi pada bagian ini."
+    )
+  if not recommendation_lines:
+    recommendation_lines.append(
+      "Performa cukup merata. Lanjutkan latihan timed practice dan review ulang jawaban kosong atau ragu-ragu."
+    )
+
+  return (
+    completed_intro
+    + "\n\n"
+    + "\n".join(section_lines)
+    + "\n\n**Ringkasan AI**\n"
+    + "\n".join(f"- {line}" for line in recommendation_lines)
+  )
+
+
 async def calculate_overall_score(attempt_id: int):
   """
   Menghitung skor attempt user-only.
-  Reading/Listening dinilai otomatis, Writing/Speaking memakai hasil koreksi AI.
-  Attempt tetap GRADING selama masih ada jawaban subjektif yang belum selesai dinilai.
+  IELTS Reading/Listening memakai konversi band 40 soal.
+  PTE dapat berisi section campuran: objective items + AI-graded essay/audio items.
   """
   attempt = (
     await MockTestAttempts.filter(id=attempt_id)
@@ -398,51 +457,69 @@ async def calculate_overall_score(attempt_id: int):
     if not answers:
       continue
 
-    total_answers = len(answers)
-
-    if section_attempt.section_type in ["READING", "LISTENING"]:
+    if test_type == "IELTS" and section_attempt.section_type in ["READING", "LISTENING"]:
       correct_count = sum(1 for ans in answers if ans.is_correct is True)
-      if test_type == "IELTS":
-        score, scaled_correct = _ielts_objective_score(correct_count, total_answers)
-        section_attempt.score = score
-        section_attempt.feedback = (
-          f"Benar {correct_count} dari {total_answers} soal. "
-          f"Estimasi konversi IELTS: {scaled_correct}/40 = band {score}."
-        )
-      else:
-        score = _pte_objective_score(correct_count, total_answers)
-        section_attempt.score = score
-        section_attempt.feedback = (
-          f"Benar {correct_count} dari {total_answers} soal. "
-          f"Estimasi skor PTE objektif: {score}/90."
-        )
-
+      total_answers = len(answers)
+      score, scaled_correct = _ielts_objective_score(correct_count, total_answers)
+      section_attempt.score = score
+      section_attempt.feedback = (
+        f"Benar {correct_count} dari {total_answers} soal. "
+        f"Estimasi konversi IELTS: {scaled_correct}/40 = band {score}."
+      )
       section_attempt.status = "COMPLETED"
       await section_attempt.save()
       section_scores.append(section_attempt.score)
       continue
 
-    if section_attempt.section_type in ["WRITING", "SPEAKING"]:
-      valid_scores = [ans.score for ans in answers if ans.score is not None]
-      section_has_pending_ai = len(valid_scores) < total_answers
+    objective_answers = [ans for ans in answers if ans.is_correct is not None]
+    ai_scored_answers = [ans for ans in answers if ans.score is not None]
+    unresolved_answers = [ans for ans in answers if ans.is_correct is None and ans.score is None]
 
-      if section_has_pending_ai:
-        pending_ai_grading = True
-        section_attempt.status = "IN_PROGRESS"
-        section_attempt.feedback = "Sebagian jawaban masih dinilai oleh AI."
+    if unresolved_answers:
+      pending_ai_grading = True
+      section_attempt.status = "IN_PROGRESS"
+      section_attempt.feedback = "Sebagian jawaban masih dinilai oleh AI."
 
-      if valid_scores:
-        avg_score = sum(valid_scores) / len(valid_scores)
-        section_attempt.score = _normalize_overall_score(avg_score, test_type)
-        if not section_has_pending_ai:
-          section_attempt.status = "COMPLETED"
-          section_attempt.feedback = "Selesai dinilai oleh AI."
+    score_parts: list[Decimal] = []
+    if objective_answers:
+      correct_count = sum(1 for ans in objective_answers if ans.is_correct is True)
+      total_objective = len(objective_answers)
+      if test_type == "IELTS":
+        objective_score, scaled_correct = _ielts_objective_score(correct_count, total_objective)
+        objective_feedback = (
+          f"Benar {correct_count} dari {total_objective} soal objektif. "
+          f"Estimasi konversi IELTS: {scaled_correct}/40 = band {objective_score}."
+        )
       else:
-        section_attempt.score = None
+        objective_score = _pte_objective_score(correct_count, total_objective)
+        objective_feedback = (
+          f"Benar {correct_count} dari {total_objective} item objektif. "
+          f"Estimasi skor PTE objektif: {objective_score}/90."
+        )
+      score_parts.append(objective_score)
+    else:
+      objective_feedback = None
 
-      await section_attempt.save()
-      if section_attempt.score is not None:
-        section_scores.append(section_attempt.score)
+    if ai_scored_answers:
+      ai_average = sum(ans.score for ans in ai_scored_answers) / len(ai_scored_answers)
+      score_parts.append(_normalize_overall_score(ai_average, test_type))
+
+    if score_parts:
+      section_attempt.score = _normalize_overall_score(sum(score_parts) / len(score_parts), test_type)
+      if not unresolved_answers:
+        section_attempt.status = "COMPLETED"
+        if objective_feedback and ai_scored_answers:
+          section_attempt.feedback = f"{objective_feedback} Item subjektif selesai dinilai AI."
+        elif objective_feedback:
+          section_attempt.feedback = objective_feedback
+        else:
+          section_attempt.feedback = "Selesai dinilai oleh AI."
+    else:
+      section_attempt.score = None
+
+    await section_attempt.save()
+    if section_attempt.score is not None:
+      section_scores.append(section_attempt.score)
 
   if not section_scores:
     return
@@ -450,20 +527,13 @@ async def calculate_overall_score(attempt_id: int):
   overall = sum(section_scores) / len(section_scores)
   attempt.overall_score = _normalize_overall_score(overall, test_type)
 
-  feedback_list = []
-  for section_attempt in attempt.section_attempts:
-    score_label = section_attempt.score if section_attempt.score is not None else "menunggu AI"
-    feedback_list.append(f"- **Sesi {section_attempt.section_type}**: Skor {score_label}")
-
   if pending_ai_grading:
     attempt.status = "GRADING"
-    intro = "Skor sementara berdasarkan bagian yang sudah selesai dinilai:"
   else:
     attempt.status = "COMPLETED"
-    intro = "Seluruh bagian sudah selesai dinilai oleh sistem dan AI:"
     from datetime import datetime
 
     attempt.completed_at = datetime.now()
 
-  attempt.ai_feedback = intro + "\n\n" + "\n".join(feedback_list)
+  attempt.ai_feedback = _build_attempt_feedback_summary(attempt, test_type, pending_ai_grading)
   await attempt.save()
