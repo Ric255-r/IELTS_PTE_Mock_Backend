@@ -1,33 +1,49 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, File, UploadFile, Request
+﻿from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from fastapi_jwt import JwtAuthorizationCredentials
 
-from app.dependencies import require_authenticated_user
 from app.controllers.mock_test_controller import (
+    finish_mock_test,
     get_available_mock_tests,
+    get_mock_test_attempt,
+    get_mock_test_results,
     get_user_mock_test_history,
     start_mock_test,
     submit_question_answer,
-    finish_mock_test,
-    get_mock_test_results,
+    sync_mock_test_timer,
 )
-from app.controllers.mock_test_generator_controller import generate_mock_test_from_ai
+from app.controllers.mock_test_generator_controller import (
+    enqueue_mock_test_generation,
+    get_mock_test_generation_job,
+)
+from app.dependencies import require_authenticated_user
 
 router = APIRouter(prefix="/mock-tests", tags=["Mock Tests"])
 
 
 @router.post("/generate")
 async def generate_mock_test_route(
+    background_tasks: BackgroundTasks,
     test_type: str = "IELTS",
     difficulty: str = "MEDIUM",
     topic: str | None = None,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await generate_mock_test_from_ai(test_type, difficulty, topic)
+    return await enqueue_mock_test_generation(background_tasks, auth_user, test_type, difficulty, topic)
+
+
+@router.get("/generation-jobs/{job_id}")
+async def get_mock_test_generation_job_route(
+    job_id: int,
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await get_mock_test_generation_job(job_id, auth_user)
 
 
 @router.get("")
-async def get_available_mock_tests_route():
-    return await get_available_mock_tests()
+async def get_available_mock_tests_route(
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await get_available_mock_tests(auth_user)
 
 
 @router.get("/history")
@@ -46,6 +62,32 @@ async def start_mock_test_route(
     return await start_mock_test(id, auth_user, request)
 
 
+@router.get("/attempts/{attempt_id}")
+async def get_mock_test_attempt_route(
+    attempt_id: int,
+    request: Request,
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await get_mock_test_attempt(attempt_id, auth_user, request)
+
+
+@router.post("/attempts/{attempt_id}/sync-timer")
+async def sync_mock_test_timer_route(
+    attempt_id: int,
+    section_type: str = Form(...),
+    question_id: int | None = Form(None),
+    remaining_seconds: int = Form(...),
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await sync_mock_test_timer(
+        attempt_id=attempt_id,
+        section_type=section_type,
+        question_id=question_id,
+        remaining_seconds=remaining_seconds,
+        auth_user=auth_user,
+    )
+
+
 @router.post("/attempts/{attempt_id}/submit-answer")
 async def submit_question_answer_route(
     attempt_id: int,
@@ -61,7 +103,7 @@ async def submit_question_answer_route(
         user_answer_text=user_answer_text,
         audio_file=audio_file,
         auth_user=auth_user,
-        background_tasks=background_tasks
+        background_tasks=background_tasks,
     )
 
 
@@ -80,8 +122,3 @@ async def get_mock_test_results_route(
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
     return await get_mock_test_results(attempt_id, auth_user, request)
-
-
-
-
-
