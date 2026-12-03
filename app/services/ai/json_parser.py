@@ -28,20 +28,23 @@ def remove_markdown_json_fence(content: str) -> str:
 
 def parse_json_object(content: str) -> dict:
   cleaned_content = remove_markdown_json_fence(content)
-  fixed_content = escape_raw_latex_json(cleaned_content)
   try:
-    data = json.loads(fixed_content, strict=False)
-  except json.JSONDecodeError as exc:
-    logger.error(
-      "AI JSONDecodeError: %s | length=%d | tail=%r",
-      exc,
-      len(fixed_content),
-      fixed_content[-250:],
-    )
-    raise HTTPException(
-      status_code=502,
-      detail="Format data generator AI tidak valid (JSON Decode Error).",
-    ) from exc
+    data = json.loads(cleaned_content, strict=False)
+  except json.JSONDecodeError:
+    fixed_content = escape_raw_latex_json(cleaned_content)
+    try:
+      data = json.loads(fixed_content, strict=False)
+    except json.JSONDecodeError as exc:
+      logger.error(
+        "AI JSONDecodeError: %s | length=%d | tail=%r",
+        exc,
+        len(cleaned_content),
+        cleaned_content[-250:],
+      )
+      raise HTTPException(
+        status_code=502,
+        detail="Format data generator AI tidak valid (JSON Decode Error).",
+      ) from exc
   if not isinstance(data, dict):
     raise HTTPException(status_code=502, detail="AI response must be a JSON object")
   return data

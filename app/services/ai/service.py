@@ -18,7 +18,7 @@ class AIService:
     *,
     system_prompt: str,
     temperature: float = 0.4,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
   ):
     supports_max_tokens = "max_tokens" in inspect.signature(self.provider.generate_text).parameters
 
@@ -27,7 +27,7 @@ class AIService:
         "system_prompt": system_prompt,
         "temperature": temperature,
       }
-      if supports_max_tokens:
+      if supports_max_tokens and max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
       content = await self.provider.generate_text(prompt, **kwargs)
       data = parse_json_object(content)

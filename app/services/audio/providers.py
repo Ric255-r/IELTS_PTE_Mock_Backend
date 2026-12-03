@@ -132,7 +132,6 @@ class GeneratedTTSAudioProvider(AudioProvider):
         "Create original, natural spoken-English scripts divided into 4 parts and return only valid JSON."
       ),
       temperature=0.45,
-      max_tokens=6000,
     )
 
   def _target_words(self, duration_seconds: int | None) -> int:

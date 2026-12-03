@@ -193,6 +193,11 @@ class PTEQuestionPayload(BaseModel):
     return self
 
 
+class PTEQuestionBatchAIResponse(BaseModel):
+  instructions: str | None = None
+  questions: list[PTEQuestionPayload] = Field(min_length=1)
+
+
 class PTESectionPayload(BaseModel):
   section_type: SectionType
   section_title: str = Field(min_length=4)

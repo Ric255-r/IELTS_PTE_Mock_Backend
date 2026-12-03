@@ -1,8 +1,12 @@
+import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
+import logging
 import re
 from typing import Any
 from uuid import uuid4
+
+import requests
 
 from app.core.config import BASE_DIR
 from app.models import (
@@ -15,7 +19,7 @@ from app.models import (
   WritingTasks,
 )
 from app.prompts.listening import build_single_listening_part_prompt
-from app.prompts.pte import build_pte_section_prompt
+from app.prompts.pte import PTE_SECTION_BATCH_COUNTS, build_pte_batch_prompt
 from app.prompts.reading import build_single_reading_passage_prompt
 from app.prompts.speaking import build_speaking_prompt
 from app.prompts.writing import build_writing_prompt
@@ -27,9 +31,9 @@ from app.schemas.ai.mock_test_generation import (
   WritingAIResponse,
 )
 from app.schemas.ai.pte_generation import (
+  PTEQuestionBatchAIResponse,
   PTEQuestionPayload,
   PTEQuestionType,
-  PTESectionPayload,
 )
 from app.services.ai.service import AIService
 from app.services.audio import AudioRecommendationRequest, AudioRecommendationService
@@ -45,6 +49,7 @@ SYSTEM_PROMPT = (
   "Return only valid JSON matching the requested schema."
 )
 
+logger = logging.getLogger(__name__)
 _PART_SPLIT_RE = re.compile(r"(?im)^\s*(?:part|section)\s*([1-4])\b[^\n]*$")
 
 
@@ -185,18 +190,86 @@ def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]
   ]
 
 
+def _chunk_tts_text(text: str, max_chars: int = 180) -> list[str]:
+  cleaned = " ".join((text or "").split())
+  if not cleaned:
+    return []
+  chunks: list[str] = []
+  current: list[str] = []
+  current_len = 0
+  for word in cleaned.split(" "):
+    add_len = len(word) + (1 if current else 0)
+    if current and current_len + add_len > max_chars:
+      chunks.append(" ".join(current))
+      current = [word]
+      current_len = len(word)
+    else:
+      current.append(word)
+      current_len += add_len
+  if current:
+    chunks.append(" ".join(current))
+  return chunks
+
+
+def _google_tts_save_sync(transcript: str, output_path: Any, voice: str) -> bool:
+  tld = "com"
+  voice_lower = (voice or "").lower()
+  if "en-gb" in voice_lower:
+    tld = "co.uk"
+  elif "en-au" in voice_lower:
+    tld = "com.au"
+  elif "en-ca" in voice_lower:
+    tld = "ca"
+
+  chunks = _chunk_tts_text(transcript, max_chars=180)
+  if not chunks:
+    return False
+
+  url = f"https://translate.google.{tld}/translate_tts"
+  audio_bytes = bytearray()
+  headers = {"User-Agent": "Mozilla/5.0"}
+  for chunk in chunks:
+    resp = requests.get(
+      url,
+      params={"ie": "UTF-8", "client": "tw-ob", "tl": "en", "q": chunk},
+      headers=headers,
+      timeout=15,
+    )
+    if resp.status_code != 200 or not resp.content:
+      return False
+    audio_bytes.extend(resp.content)
+
+  if not audio_bytes:
+    return False
+  with open(output_path, "wb") as f:
+    f.write(audio_bytes)
+  return True
+
+
 async def _synthesize_tts_mp3(
   transcript: str, voice: str = "en-US-JennyNeural"
 ) -> str | None:
-  if edge_tts is None:
-    return None
   storage_dir = BASE_DIR / "storage" / "listening_generated"
   storage_dir.mkdir(parents=True, exist_ok=True)
   filename = f"listening_seg_{uuid4().hex}.mp3"
   output_path = storage_dir / filename
-  communicate = edge_tts.Communicate(transcript, voice=voice)
-  await communicate.save(str(output_path))
-  return f"/storage/listening_generated/{filename}"
+
+  if edge_tts is not None:
+    try:
+      communicate = edge_tts.Communicate(transcript, voice=voice)
+      await communicate.save(str(output_path))
+      if output_path.exists() and output_path.stat().st_size > 0:
+        return f"/storage/listening_generated/{filename}"
+    except Exception as exc:
+      logger.warning("edge-tts failed (%s); falling back to HTTP TTS.", exc)
+
+  try:
+    ok = await asyncio.to_thread(_google_tts_save_sync, transcript, output_path, voice)
+    if ok:
+      return f"/storage/listening_generated/{filename}"
+  except Exception as exc:
+    logger.error("Fallback HTTP TTS also failed: %s", exc)
+  return None
 
 
 async def _create_tts_audio_source(
@@ -303,7 +376,6 @@ class ReadingGenerator(BaseSectionGenerator):
         SingleReadingPassageAIResponse,
         system_prompt=SYSTEM_PROMPT,
         temperature=0.45,
-        max_tokens=8000,
       )
       passage = resp.passage
       if len(passage.questions) != q_count:
@@ -421,7 +493,6 @@ class ListeningGenerator(BaseSectionGenerator):
         SingleListeningPartAIResponse,
         system_prompt=SYSTEM_PROMPT,
         temperature=0.35,
-        max_tokens=3500,
       )
       part_data = part_resp.part
       part_data.part_number = p_num
@@ -476,7 +547,6 @@ class WritingGenerator(BaseSectionGenerator):
       WritingAIResponse,
       system_prompt=SYSTEM_PROMPT,
       temperature=0.45,
-      max_tokens=4500,
     )
     section = await self.create_section(context, payload.instructions)
     for task in sorted(payload.tasks, key=lambda item: item.task_number):
@@ -530,7 +600,6 @@ class SpeakingGenerator(BaseSectionGenerator):
       SpeakingAIResponse,
       system_prompt=SYSTEM_PROMPT,
       temperature=0.45,
-      max_tokens=3000,
     )
     section = await self.create_section(context, payload.instructions)
     for index, speaking_prompt in enumerate(payload.prompts, start=1):
@@ -574,31 +643,42 @@ class BasePTESectionGenerator(BaseSectionGenerator):
     "en-CA-ClaraNeural",
   )
 
+  SECTION_INSTRUCTIONS = {
+    "SPEAKING_WRITING": "Complete all Speaking and Writing tasks within the allotted section time.",
+    "READING": "Read each passage carefully and answer all PTE Reading items.",
+    "LISTENING": "Listen carefully to each recording (played once) and answer each item.",
+  }
+
   async def generate(self, context: GenerationContext) -> TestSections:
-    prompt = build_pte_section_prompt(
-      self.section_type, context.difficulty, context.topic
+    batch_count = PTE_SECTION_BATCH_COUNTS.get(self.section_type, 3)
+    all_questions: list[PTEQuestionPayload] = []
+    instructions = self.SECTION_INSTRUCTIONS.get(
+      self.section_type, f"Complete all {self.section_type} tasks."
     )
-    payload: PTESectionPayload = await self.ai_service.generate_schema(
-      prompt,
-      PTESectionPayload,
-      system_prompt=SYSTEM_PROMPT,
-      temperature=0.4,
-      max_tokens=5500,
-    )
-    if payload.section_type != self.section_type:
-      raise SectionGenerationError(
-        f"Expected PTE section_type {self.section_type}, got {payload.section_type}"
+
+    for batch_idx in range(1, batch_count + 1):
+      prompt = build_pte_batch_prompt(
+        self.section_type, batch_idx, context.difficulty, context.topic
       )
+      batch_resp: PTEQuestionBatchAIResponse = await self.ai_service.generate_schema(
+        prompt,
+        PTEQuestionBatchAIResponse,
+        system_prompt=SYSTEM_PROMPT,
+        temperature=0.4,
+      )
+      if batch_idx == 1 and batch_resp.instructions:
+        instructions = batch_resp.instructions
+      all_questions.extend(batch_resp.questions)
 
     section = await TestSections.create(
       mock_test=context.mock_test,
       section_type=self.section_type,
-      instructions=payload.instructions,
-      duration_minutes=payload.duration_minutes or self.duration_minutes,
+      instructions=instructions,
+      duration_minutes=self.duration_minutes,
       order_number=self.order_number,
     )
 
-    for question_index, question in enumerate(payload.questions, start=1):
+    for question_index, question in enumerate(all_questions, start=1):
       await self._create_pte_question(
         context=context,
         section=section,
