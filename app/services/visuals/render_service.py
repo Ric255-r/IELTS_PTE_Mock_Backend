@@ -86,7 +86,8 @@ class VisualRenderService:
       width = min(0.72 / max(1, len(series)), 0.28)
       offset_start = -((len(series) - 1) * width) / 2
       for index, item in enumerate(series):
-        values = self._numeric_values(item.get("values", [])) if isinstance(item, dict) else []
+        raw_vals = self._numeric_values(item.get("values", [])) if isinstance(item, dict) else []
+        values = (raw_vals + [0.0] * len(categories))[: len(categories)]
         name = str(item.get("name", "Series")) if isinstance(item, dict) else "Series"
         positions = [x + offset_start + (index * width) for x in x_positions]
         bars = ax.bar(positions, values, width=width, label=name, color=self.PALETTE[index % len(self.PALETTE)])
@@ -94,7 +95,8 @@ class VisualRenderService:
       ax.set_xticks(x_positions, categories)
     else:
       for index, item in enumerate(series):
-        values = self._numeric_values(item.get("values", [])) if isinstance(item, dict) else []
+        raw_vals = self._numeric_values(item.get("values", [])) if isinstance(item, dict) else []
+        values = (raw_vals + [0.0] * len(categories))[: len(categories)]
         name = str(item.get("name", "Series")) if isinstance(item, dict) else "Series"
         ax.plot(
           x_positions,
@@ -121,9 +123,12 @@ class VisualRenderService:
   def _render_pie(self, ax, spec: VisualSpec) -> None:
     data = spec.data or {}
     labels = [str(item) for item in (data.get("labels") or data.get("categories") or [])]
-    values = self._numeric_values(data.get("values") or [])
-    if not labels or not values:
-      raise VisualRenderError("Pie chart requires labels and values")
+    values = [max(0.0, v) for v in self._numeric_values(data.get("values") or [])]
+    pair_count = min(len(labels), len(values))
+    labels = labels[:pair_count]
+    values = values[:pair_count]
+    if not labels or not values or sum(values) <= 0:
+      raise VisualRenderError("Pie chart requires positive labels and values")
     ax.pie(
       values,
       labels=labels,
@@ -137,9 +142,20 @@ class VisualRenderService:
 
   def _render_table(self, ax, spec: VisualSpec) -> None:
     ax.axis("off")
+    headers = [str(h) for h in (spec.headers or [])]
+    col_count = len(headers)
+    if col_count == 0 or not spec.rows:
+      raise VisualRenderError("Table requires non-empty headers and rows")
+    normalized_rows = [
+      ([str(cell) for cell in row] + [""] * col_count)[:col_count]
+      for row in spec.rows
+      if isinstance(row, list)
+    ]
+    if not normalized_rows:
+      raise VisualRenderError("Table requires at least one valid row")
     table = ax.table(
-      cellText=spec.rows,
-      colLabels=spec.headers,
+      cellText=normalized_rows,
+      colLabels=headers,
       cellLoc="center",
       loc="center",
     )

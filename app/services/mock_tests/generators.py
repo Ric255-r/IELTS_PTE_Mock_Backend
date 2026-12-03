@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from decimal import Decimal
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -13,19 +14,23 @@ from app.models import (
   TestSections,
   WritingTasks,
 )
-from app.prompts.listening import build_listening_prompt
-from app.prompts.pte import build_pte_mock_test_prompt
-from app.prompts.reading import build_reading_prompt
+from app.prompts.listening import build_single_listening_part_prompt
+from app.prompts.pte import build_pte_section_prompt
+from app.prompts.reading import build_single_reading_passage_prompt
 from app.prompts.speaking import build_speaking_prompt
 from app.prompts.writing import build_writing_prompt
 from app.schemas.ai.mock_test_generation import (
   AIQuestion,
-  ListeningAIResponse,
-  ReadingAIResponse,
+  SingleListeningPartAIResponse,
+  SingleReadingPassageAIResponse,
   SpeakingAIResponse,
   WritingAIResponse,
 )
-from app.schemas.ai.pte_generation import PTEMockTestAIResponse, PTEQuestionPayload
+from app.schemas.ai.pte_generation import (
+  PTEQuestionPayload,
+  PTEQuestionType,
+  PTESectionPayload,
+)
 from app.services.ai.service import AIService
 from app.services.audio import AudioRecommendationRequest, AudioRecommendationService
 from app.services.visuals import VisualRenderService
@@ -34,10 +39,13 @@ try:
   import edge_tts
 except ImportError:  # pragma: no cover
   edge_tts = None
+
 SYSTEM_PROMPT = (
   "You are a senior IELTS and PTE Academic test designer. "
   "Return only valid JSON matching the requested schema."
 )
+
+_PART_SPLIT_RE = re.compile(r"(?im)^\s*(?:part|section)\s*([1-4])\b[^\n]*$")
 
 
 @dataclass(frozen=True)
@@ -70,14 +78,20 @@ class BaseSectionGenerator:
       order_number=self.order_number,
     )
 
-  def _question_options(self, question: AIQuestion) -> dict[str, Any] | None:
+  def _question_options(self, question: AIQuestion) -> dict[str, Any]:
+    mode = "single_choice" if question.choices else "text"
     if question.choices:
       return {
         "choices": question.choices,
         "correct_answer": question.correct_answer,
-        "metadata": question.metadata,
+        "response_mode": mode,
+        "metadata": dict(question.metadata or {}),
       }
-    return {"correct_answer": question.correct_answer, "metadata": question.metadata}
+    return {
+      "correct_answer": question.correct_answer,
+      "response_mode": mode,
+      "metadata": dict(question.metadata or {}),
+    }
 
   def _visual_spec_from_question(self, question: AIQuestion) -> dict[str, Any] | None:
     if question.visual_spec:
@@ -102,7 +116,6 @@ class BaseSectionGenerator:
     return merged_options
 
 
-
 def _split_text_evenly(text: str, parts: int) -> list[str]:
   words = text.split()
   if not words:
@@ -116,6 +129,68 @@ def _split_text_evenly(text: str, parts: int) -> list[str]:
   return chunks
 
 
+def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]:
+  meta = audio_source.metadata if isinstance(audio_source.metadata, dict) else {}
+  raw_parts = meta.get("parts")
+  if isinstance(raw_parts, list) and len(raw_parts) == 4:
+    valid_parts = []
+    for idx, item in enumerate(raw_parts, start=1):
+      if isinstance(item, dict) and str(item.get("transcript") or "").strip():
+        valid_parts.append(
+          {
+            "part_number": int(item.get("part_number") or idx),
+            "title": str(item.get("title") or f"Part {idx}"),
+            "context": str(item.get("context") or f"Listening Part {idx}"),
+            "transcript": str(item["transcript"]).strip(),
+          }
+        )
+    if len(valid_parts) == 4:
+      return sorted(valid_parts, key=lambda p: p["part_number"])
+
+  full_text = (audio_source.transcript or "").strip()
+  matches = list(_PART_SPLIT_RE.finditer(full_text))
+  if len(matches) >= 4:
+    extracted: list[dict[str, Any]] = []
+    for idx in range(4):
+      start = matches[idx].end()
+      end = matches[idx + 1].start() if idx + 1 < len(matches) else len(full_text)
+      segment = full_text[start:end].strip()
+      if segment:
+        extracted.append(
+          {
+            "part_number": idx + 1,
+            "title": matches[idx].group(0).strip() or f"Part {idx + 1}",
+            "context": f"Section {idx + 1} of {audio_source.title}",
+            "transcript": segment,
+          }
+        )
+    if len(extracted) == 4:
+      return extracted
+
+  chunks = _split_text_evenly(full_text, 4)
+  return [
+    {
+      "part_number": idx + 1,
+      "title": f"Part {idx + 1}",
+      "context": f"Part {idx + 1} - {audio_source.topic or 'Academic English'}",
+      "transcript": chunks[idx],
+    }
+    for idx in range(4)
+  ]
+
+
+async def _synthesize_tts_mp3(transcript: str, voice: str = "en-US-JennyNeural") -> str | None:
+  if edge_tts is None:
+    return None
+  storage_dir = BASE_DIR / "storage" / "listening_generated"
+  storage_dir.mkdir(parents=True, exist_ok=True)
+  filename = f"listening_seg_{uuid4().hex}.mp3"
+  output_path = storage_dir / filename
+  communicate = edge_tts.Communicate(transcript, voice=voice)
+  await communicate.save(str(output_path))
+  return f"/storage/listening_generated/{filename}"
+
+
 async def _create_tts_audio_source(
   base_source: AudioSources,
   *,
@@ -123,25 +198,18 @@ async def _create_tts_audio_source(
   transcript: str,
   metadata: dict[str, Any],
 ) -> AudioSources:
-  if edge_tts is None:
-    return base_source
-
-  storage_dir = BASE_DIR / "storage" / "listening_generated"
-  storage_dir.mkdir(parents=True, exist_ok=True)
-  filename = f"listening_part_{uuid4().hex}.mp3"
-  output_path = storage_dir / filename
   voice = str((base_source.metadata or {}).get("voice") or "en-US-JennyNeural")
-  communicate = edge_tts.Communicate(transcript or base_source.transcript or title, voice=voice)
-  await communicate.save(str(output_path))
+  spoken_text = (transcript or base_source.transcript or title).strip()
+  audio_url = await _synthesize_tts_mp3(spoken_text, voice=voice) or base_source.audio_url
 
-  duration_seconds = max(10, int((len((transcript or "").split()) / 135) * 60))
+  duration_seconds = max(8, int((len(spoken_text.split()) / 135) * 60))
   return await AudioSources.create(
-    title=title,
+    title=title[:255],
     topic=base_source.topic,
     source="TTS_GENERATED_SEGMENT",
     source_url=base_source.source_url,
-    audio_url=f"/storage/listening_generated/{filename}",
-    transcript=transcript,
+    audio_url=audio_url,
+    transcript=spoken_text,
     transcript_source=base_source.transcript_source,
     duration_seconds=duration_seconds,
     accent=base_source.accent,
@@ -153,25 +221,98 @@ async def _create_tts_audio_source(
     is_active=True,
   )
 
+
+async def _create_standalone_pte_audio_source(
+  *,
+  title: str,
+  topic: str | None,
+  transcript: str,
+  difficulty: str,
+  metadata: dict[str, Any],
+  voice: str = "en-US-JennyNeural",
+) -> AudioSources:
+  spoken_text = transcript.strip()
+  audio_url = await _synthesize_tts_mp3(spoken_text, voice=voice)
+  if edge_tts is not None and not audio_url:
+    raise SectionGenerationError(f"Failed to synthesize TTS audio for {title}")
+
+  duration_seconds = max(5, int((len(spoken_text.split()) / 135) * 60))
+  return await AudioSources.create(
+    title=title[:255],
+    topic=(topic or "PTE Academic")[:255],
+    source="TTS_GENERATED_PTE_ITEM",
+    source_url=None,
+    audio_url=audio_url,
+    transcript=spoken_text,
+    transcript_source="AI_GENERATED_DEEPSEEK",
+    duration_seconds=duration_seconds,
+    accent="International English",
+    cefr_level="B2",
+    ielts_band=Decimal("6.5"),
+    language="en",
+    license="Generated original content for this application",
+    metadata={
+      "voice": voice,
+      "generation_difficulty": difficulty,
+      **metadata,
+    },
+    is_active=True,
+  )
+
+
 class ReadingGenerator(BaseSectionGenerator):
   section_type = "READING"
   duration_minutes = 60
   order_number = 2
 
   async def generate(self, context: GenerationContext) -> TestSections:
-    prompt = build_reading_prompt(context.test_type, context.difficulty, context.topic)
-    payload: ReadingAIResponse = await self.ai_service.generate_schema(
-      prompt,
-      ReadingAIResponse,
-      system_prompt=SYSTEM_PROMPT,
-      temperature=0.45,
+    passage_plan = [
+      (1, 13, 1),
+      (2, 13, 14),
+      (3, 14, 27),
+    ]
+    generated_passages = []
+    used_subtopics: list[str] = []
+
+    for passage_num, q_count, start_q in passage_plan:
+      prompt = build_single_reading_passage_prompt(
+        test_type=context.test_type,
+        difficulty=context.difficulty,
+        passage_number=passage_num,
+        question_count=q_count,
+        start_question_number=start_q,
+        topic=context.topic,
+        excluded_subtopics=used_subtopics,
+      )
+      resp: SingleReadingPassageAIResponse = await self.ai_service.generate_schema(
+        prompt,
+        SingleReadingPassageAIResponse,
+        system_prompt=SYSTEM_PROMPT,
+        temperature=0.45,
+        max_tokens=5000,
+      )
+      passage = resp.passage
+      if len(passage.questions) != q_count:
+        # Trim if slightly over, or raise to retry if fewer than requested
+        if len(passage.questions) > q_count:
+          passage.questions = passage.questions[:q_count]
+        else:
+          raise SectionGenerationError(
+            f"Reading Passage {passage_num} returned {len(passage.questions)} questions, expected {q_count}"
+          )
+      passage.passage_number = passage_num
+      generated_passages.append(passage)
+      used_subtopics.append(passage.title)
+
+    section = await self.create_section(
+      context,
+      "Read the three academic passages carefully and answer Questions 1-40 within 60 minutes.",
     )
-    section = await self.create_section(context, payload.instructions)
-    total_questions = sum(len(passage.questions) for passage in payload.passages)
-    max_visual_questions = total_questions // 4
+    max_visual_questions = 6
     rendered_visual_count = 0
     order_number = 1
-    for passage in sorted(payload.passages, key=lambda item: item.passage_number):
+
+    for passage in generated_passages:
       stored_passage = await ReadingPassages.create(
         mock_test=context.mock_test,
         title=passage.title,
@@ -182,10 +323,17 @@ class ReadingGenerator(BaseSectionGenerator):
       )
       for question in passage.questions:
         options = self._question_options(question)
+        options["metadata"].update(
+          {
+            "passage_number": passage.passage_number,
+            "question_number": order_number,
+            "response_mode": options["response_mode"],
+          }
+        )
         visual_spec = self._visual_spec_from_question(question)
         if visual_spec and rendered_visual_count < max_visual_questions:
-          options = self._attach_visual_options(options, visual_spec)
-          if options and options.get("visual_image_url"):
+          options = self._attach_visual_options(options, visual_spec) or options
+          if options.get("visual_image_url"):
             rendered_visual_count += 1
         await TestQuestions.create(
           section=section,
@@ -213,45 +361,66 @@ class ListeningGenerator(BaseSectionGenerator):
     audio_source = await self.audio_service.recommend(
       AudioRecommendationRequest(
         topic=context.topic,
-        duration_seconds=900,
+        duration_seconds=720,
         difficulty=context.difficulty,
         language="en",
+        prefer_fresh=True,
+        render_full_audio=False,
       )
     )
     if not audio_source or not audio_source.transcript:
       raise SectionGenerationError(
         "No suitable AudioSource with transcript is available for Listening generation"
       )
-    prompt = build_listening_prompt(
-      context.test_type,
-      context.difficulty,
-      audio_source.title,
-      audio_source.topic,
-      audio_source.transcript,
-    )
-    payload: ListeningAIResponse = await self.ai_service.generate_schema(
-      prompt,
-      ListeningAIResponse,
-      system_prompt=SYSTEM_PROMPT,
-      temperature=0.35,
-    )
-    section = await self.create_section(context, payload.instructions)
-    sorted_parts = sorted(payload.parts, key=lambda item: item.part_number)
-    transcript_chunks = _split_text_evenly(audio_source.transcript, len(sorted_parts))
+
+    structured_parts = _extract_listening_parts(audio_source)
+    part_payloads = []
     part_audio_sources: dict[int, AudioSources] = {}
-    for index, listening_part in enumerate(sorted_parts):
-      part_audio_sources[listening_part.part_number] = await _create_tts_audio_source(
+
+    for part_info in structured_parts:
+      p_num = int(part_info["part_number"])
+      p_title = str(part_info["title"])
+      p_context = str(part_info["context"])
+      p_transcript = str(part_info["transcript"])
+      start_q = (p_num - 1) * 10 + 1
+
+      part_audio_sources[p_num] = await _create_tts_audio_source(
         audio_source,
-        title=f"{audio_source.title} - {listening_part.title}",
-        transcript=transcript_chunks[index] if index < len(transcript_chunks) else audio_source.transcript,
-        metadata={"segment_type": "IELTS_LISTENING_PART", "part_number": listening_part.part_number},
+        title=f"{audio_source.title} - Part {p_num}",
+        transcript=p_transcript,
+        metadata={"segment_type": "IELTS_LISTENING_PART", "part_number": p_num},
       )
 
+      part_prompt = build_single_listening_part_prompt(
+        test_type=context.test_type,
+        difficulty=context.difficulty,
+        part_number=p_num,
+        part_title=p_title,
+        part_context=p_context,
+        part_transcript=p_transcript,
+        start_question_number=start_q,
+      )
+      part_resp: SingleListeningPartAIResponse = await self.ai_service.generate_schema(
+        part_prompt,
+        SingleListeningPartAIResponse,
+        system_prompt=SYSTEM_PROMPT,
+        temperature=0.35,
+        max_tokens=3500,
+      )
+      part_data = part_resp.part
+      part_data.part_number = p_num
+      part_payloads.append(part_data)
+
+    section = await self.create_section(
+      context,
+      "Listen carefully to each of the four recordings (played once) and answer Questions 1-40.",
+    )
+
     order_number = 1
-    for listening_part in sorted_parts:
+    for listening_part in sorted(part_payloads, key=lambda item: item.part_number):
       part_audio_source = part_audio_sources.get(listening_part.part_number, audio_source)
       for question in listening_part.questions:
-        options = self._question_options(question) or {}
+        options = self._question_options(question)
         metadata = dict(options.get("metadata") or {})
         metadata.update(
           {
@@ -259,14 +428,10 @@ class ListeningGenerator(BaseSectionGenerator):
             "part_title": listening_part.title,
             "part_context": listening_part.context,
             "question_number": order_number,
-            "response_mode": "single_choice" if question.choices else "text",
+            "response_mode": options["response_mode"],
           }
         )
         options["metadata"] = metadata
-        if question.choices:
-          options["response_mode"] = "single_choice"
-        else:
-          options["response_mode"] = "text"
         await TestQuestions.create(
           section=section,
           audio_source=part_audio_source,
@@ -293,6 +458,7 @@ class WritingGenerator(BaseSectionGenerator):
       WritingAIResponse,
       system_prompt=SYSTEM_PROMPT,
       temperature=0.45,
+      max_tokens=4500,
     )
     section = await self.create_section(context, payload.instructions)
     for task in sorted(payload.tasks, key=lambda item: item.task_number):
@@ -305,19 +471,22 @@ class WritingGenerator(BaseSectionGenerator):
         model_answer=task.model_answer,
         word_limit=task.word_limit,
       )
+      options = self._attach_visual_options(
+        {"task_type": task.task_type, "word_limit": task.word_limit, "response_mode": "essay"},
+        task.visual_spec,
+      ) or {"task_type": task.task_type, "word_limit": task.word_limit, "response_mode": "essay"}
+
       question_text = task.prompt_text
-      if task.visual_description:
+      if task.visual_description and not options.get("visual_image_url"):
         question_text = f"{task.prompt_text}\n\nVisual data: {task.visual_description}"
+
       await TestQuestions.create(
         section=section,
         writing_task=stored_task,
         question_type="ESSAY",
         question_text=question_text,
         sample_answer=task.model_answer,
-        options=self._attach_visual_options(
-          {"task_type": task.task_type, "word_limit": task.word_limit, "response_mode": "essay"},
-          task.visual_spec,
-        ),
+        options=options,
         order_number=task.task_number,
       )
     return section
@@ -335,6 +504,7 @@ class SpeakingGenerator(BaseSectionGenerator):
       SpeakingAIResponse,
       system_prompt=SYSTEM_PROMPT,
       temperature=0.45,
+      max_tokens=3000,
     )
     section = await self.create_section(context, payload.instructions)
     for index, speaking_prompt in enumerate(payload.prompts, start=1):
@@ -368,68 +538,61 @@ class SpeakingGenerator(BaseSectionGenerator):
     return section
 
 
-class PTEMockTestGenerator(BaseSectionGenerator):
-  section_type = "PTE"
-  duration_minutes = 131
-  order_number = 1
+class BasePTESectionGenerator(BaseSectionGenerator):
+  VOICES = ("en-US-JennyNeural", "en-GB-RyanNeural", "en-AU-NatashaNeural", "en-CA-ClaraNeural")
 
-  def __init__(self, ai_service: AIService, audio_service: AudioRecommendationService) -> None:
-    super().__init__(ai_service)
-    self.audio_service = audio_service
-
-  async def generate(self, context: GenerationContext) -> list[TestSections]:
-    audio_source = await self.audio_service.recommend(
-      AudioRecommendationRequest(
-        topic=context.topic,
-        duration_seconds=1200,
-        difficulty=context.difficulty,
-        language="en",
-      )
-    )
-    if not audio_source or not audio_source.transcript:
-      raise SectionGenerationError(
-        "No suitable AudioSource with transcript is available for PTE Listening generation"
-      )
-
-    prompt = build_pte_mock_test_prompt(context.difficulty, context.topic, audio_source.transcript)
-    payload: PTEMockTestAIResponse = await self.ai_service.generate_schema(
+  async def generate(self, context: GenerationContext) -> TestSections:
+    prompt = build_pte_section_prompt(self.section_type, context.difficulty, context.topic)
+    payload: PTESectionPayload = await self.ai_service.generate_schema(
       prompt,
-      PTEMockTestAIResponse,
+      PTESectionPayload,
       system_prompt=SYSTEM_PROMPT,
       temperature=0.4,
+      max_tokens=5500,
+    )
+    if payload.section_type != self.section_type:
+      raise SectionGenerationError(
+        f"Expected PTE section_type {self.section_type}, got {payload.section_type}"
+      )
+
+    section = await TestSections.create(
+      mock_test=context.mock_test,
+      section_type=self.section_type,
+      instructions=payload.instructions,
+      duration_minutes=payload.duration_minutes or self.duration_minutes,
+      order_number=self.order_number,
     )
 
-    sections: list[TestSections] = []
-    for section_index, pte_section in enumerate(payload.sections, start=1):
-      section = await TestSections.create(
-        mock_test=context.mock_test,
-        section_type=pte_section.section_type,
-        instructions=pte_section.instructions,
-        duration_minutes=pte_section.duration_minutes,
-        order_number=section_index,
+    for question_index, question in enumerate(payload.questions, start=1):
+      await self._create_pte_question(
+        context=context,
+        section=section,
+        question=question,
+        order_number=question_index,
       )
-      sections.append(section)
-      for question_index, question in enumerate(pte_section.questions, start=1):
-        await self._create_pte_question(
-          context=context,
-          section=section,
-          question=question,
-          audio_source=audio_source if pte_section.section_type == "LISTENING" else None,
-          order_number=question_index,
-        )
-    return sections
+    return section
 
   async def _create_pte_question(
     self,
+    *,
     context: GenerationContext,
     section: TestSections,
     question: PTEQuestionPayload,
-    audio_source,
     order_number: int,
   ) -> None:
-    options = self._pte_question_options(question)
+    options = self._pte_question_options(question, order_number)
+    if (
+      question.question_type == PTEQuestionType.DESCRIBE_IMAGE
+      and not options.get("visual_image_url")
+    ):
+      raise SectionGenerationError(
+        f"Failed to render visual image for DESCRIBE_IMAGE item {order_number}: "
+        f"{options.get('visual_render_error', 'unknown render error')}"
+      )
+
     writing_task = None
     speaking_prompt = None
+    item_audio_source = None
 
     if question.response_mode == "essay":
       writing_task = await WritingTasks.create(
@@ -452,16 +615,18 @@ class PTEMockTestGenerator(BaseSectionGenerator):
         preparation_seconds=question.preparation_seconds,
         speaking_seconds=question.response_seconds,
       )
-    item_audio_source = audio_source
-    if audio_source and section.section_type == "LISTENING":
-      chunks = _split_text_evenly(audio_source.transcript or "", 12)
-      transcript = chunks[(order_number - 1) % len(chunks)] if chunks else audio_source.transcript
-      item_audio_source = await _create_tts_audio_source(
-        audio_source,
-        title=f"{audio_source.title} - PTE Listening Item {order_number}",
-        transcript=transcript,
+
+    if question.audio_script and question.audio_script.strip():
+      voice = self.VOICES[(order_number - 1) % len(self.VOICES)]
+      item_audio_source = await _create_standalone_pte_audio_source(
+        title=f"PTE {section.section_type} - {question.question_type.value} #{order_number}",
+        topic=context.topic,
+        transcript=question.audio_script,
+        difficulty=context.difficulty,
+        voice=voice,
         metadata={
-          "segment_type": "PTE_LISTENING_ITEM",
+          "segment_type": "PTE_ITEM_AUDIO",
+          "section_type": section.section_type,
           "question_type": question.question_type.value,
           "question_number": order_number,
         },
@@ -480,11 +645,12 @@ class PTEMockTestGenerator(BaseSectionGenerator):
       order_number=order_number,
     )
 
-  def _pte_question_options(self, question: PTEQuestionPayload) -> dict[str, Any]:
+  def _pte_question_options(self, question: PTEQuestionPayload, order_number: int) -> dict[str, Any]:
     metadata = dict(question.metadata or {})
     metadata.update(
       {
         "question_type": question.question_type.value,
+        "question_number": order_number,
         "response_mode": question.response_mode,
         "preparation_seconds": question.preparation_seconds,
         "response_seconds": question.response_seconds,
@@ -517,9 +683,53 @@ class PTEMockTestGenerator(BaseSectionGenerator):
     if isinstance(question.correct_answer, str):
       return question.correct_answer
     if isinstance(question.correct_answer, list):
-      return " | ".join(question.correct_answer)
+      return " | ".join(str(v) for v in question.correct_answer)
     if question.correct_order:
       return " | ".join(question.correct_order)
     return question.model_answer
 
 
+class PTESpeakingWritingGenerator(BasePTESectionGenerator):
+  section_type = "SPEAKING_WRITING"
+  duration_minutes = 54
+  order_number = 1
+
+
+class PTEReadingGenerator(BasePTESectionGenerator):
+  section_type = "READING"
+  duration_minutes = 32
+  order_number = 2
+
+
+class PTEListeningGenerator(BasePTESectionGenerator):
+  section_type = "LISTENING"
+  duration_minutes = 45
+  order_number = 3
+
+
+class PTEMockTestGenerator(BaseSectionGenerator):
+  """Compatibility wrapper delegating to the 3 modular PTE section generators."""
+
+  section_type = "PTE"
+  duration_minutes = 131
+  order_number = 1
+
+  def __init__(
+    self,
+    ai_service: AIService,
+    audio_service: AudioRecommendationService | None = None,
+    visual_service: VisualRenderService | None = None,
+  ) -> None:
+    super().__init__(ai_service, visual_service=visual_service)
+    self.audio_service = audio_service
+
+  async def generate(self, context: GenerationContext) -> list[TestSections]:
+    generators = [
+      PTESpeakingWritingGenerator(self.ai_service, self.visual_service),
+      PTEReadingGenerator(self.ai_service, self.visual_service),
+      PTEListeningGenerator(self.ai_service, self.visual_service),
+    ]
+    sections: list[TestSections] = []
+    for gen in generators:
+      sections.append(await gen.generate(context))
+    return sections

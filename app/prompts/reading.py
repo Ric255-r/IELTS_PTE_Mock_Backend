@@ -1,3 +1,63 @@
+from app.prompts.visual_guide import VISUAL_SPEC_JSON_GUIDE
+
+
+def build_single_reading_passage_prompt(
+  test_type: str,
+  difficulty: str,
+  passage_number: int,
+  question_count: int,
+  start_question_number: int,
+  topic: str | None = None,
+  excluded_subtopics: list[str] | None = None,
+) -> str:
+  topic_line = f"Broad topic area: {topic}." if topic else "Choose a realistic academic journal/science/history topic."
+  avoid_line = (
+    f"Avoid repeating these subtopics already used in earlier passages: {', '.join(excluded_subtopics)}."
+    if excluded_subtopics
+    else ""
+  )
+  end_q = start_question_number + question_count - 1
+  return f"""
+Generate Passage {passage_number} for a {test_type} Academic Reading mock test.
+Difficulty: {difficulty}.
+{topic_line}
+{avoid_line}
+
+Return ONLY valid JSON with this exact top-level shape:
+{{
+  "instructions": "Read Passage {passage_number} carefully and answer Questions {start_question_number}-{end_q}.",
+  "passage": {{
+    "passage_number": {passage_number},
+    "title": "...",
+    "topic": "...",
+    "passage_text": "700-900 words of academic prose with clear paragraph breaks (Paragraph A, B, C, ...).",
+    "questions": [
+      {{
+        "question_type": "MCQ",
+        "question_text": "Question {start_question_number}: ...",
+        "choices": ["A. ...", "B. ...", "C. ...", "D. ..."],
+        "correct_answer": "A. ...",
+        "metadata": {{"question_number": {start_question_number}, "visual_spec": null}}
+      }}
+    ]
+  }}
+}}
+
+Rules:
+- `passage_text` MUST be between 680 and 920 words (use clear paragraphs labelled A, B, C, D, E, F).
+- Create EXACTLY {question_count} questions numbered {start_question_number} through {end_q}.
+- Mix at least 3 different IELTS question types in this passage from:
+  MCQ, TRUE_FALSE_NOT_GIVEN, MATCHING_HEADINGS, MATCHING_INFORMATION, SENTENCE_COMPLETION, SUMMARY_COMPLETION, SHORT_ANSWER.
+- Choice rules by question_type:
+  - MCQ: `choices` MUST have exactly 4 strings ("A. ...", "B. ...", "C. ...", "D. ...") and `correct_answer` MUST match one exact choice.
+  - TRUE_FALSE_NOT_GIVEN: `choices` MUST be ["TRUE", "FALSE", "NOT GIVEN"] and `correct_answer` MUST be one of them.
+  - MATCHING_HEADINGS / MATCHING_INFORMATION: `choices` MUST list the available headings or paragraph labels (e.g. ["Paragraph A", "Paragraph B", "Paragraph C", "Paragraph D"]) and `correct_answer` MUST match one exact choice.
+  - SENTENCE_COMPLETION / SUMMARY_COMPLETION / SHORT_ANSWER: `choices` MUST be `null`, and `correct_answer` MUST be a concise word/phrase (1-3 words) taken directly from the passage.
+- Optional visual: at most 1 or 2 questions in this passage may include `visual_spec` when a small table/chart clarifies data in the passage.
+{VISUAL_SPEC_JSON_GUIDE}
+""".strip()
+
+
 def build_reading_prompt(test_type: str, difficulty: str, topic: str | None = None) -> str:
   topic_line = f"Topic family: {topic}." if topic else "Choose one realistic academic topic family."
   return f"""
@@ -5,36 +65,6 @@ Generate the Reading section for a {test_type} Academic mock test.
 Difficulty: {difficulty}.
 {topic_line}
 
-Return only valid JSON with this exact top-level shape:
-{{
-  "section_title": "Academic Reading",
-  "instructions": "...",
-  "passages": [
-    {{
-      "passage_number": 1,
-      "title": "...",
-      "topic": "...",
-      "passage_text": "700-1000 words. Use paragraph breaks. Do not include questions in the passage.",
-      "questions": [
-        {{"question_type":"MCQ","question_text":"Questions 1-1: ...","choices":["A. ...","B. ...","C. ...","D. ..."],"correct_answer":"A. ...","metadata":{{"question_number":1,"visual_spec": null}}}}
-      ]
-    }}
-  ]
-}}
-
-Rules:
-- Create exactly 3 passages: Passage 1, Passage 2, Passage 3.
-- Create exactly 40 Reading questions total.
-- Passage 1 must contain 13 questions, Passage 2 must contain 13 questions, and Passage 3 must contain 14 questions.
-- Number questions sequentially from 1 to 40 in metadata.question_number and in question_text where natural.
-- Each passage must be 700-1000 words.
-- Mix these IELTS question types across the section: MCQ, TRUE_FALSE_NOT_GIVEN, MATCHING_HEADINGS, MATCHING_INFORMATION, SENTENCE_COMPLETION, SUMMARY_COMPLETION, SHORT_ANSWER.
-- Every question must be answerable from its own passage only.
-- Do not duplicate passage text inside any question.
-- Do not create questions that depend on another passage.
-- For MCQ, choices must contain exactly 4 strings and correct_answer must exactly match one choice.
-- About 1 in 4 Reading questions may include metadata.visual_spec when a small supporting visual would improve the question.
-- Use visual_spec only for factual support, not decoration. Keep most Reading questions text-only.
-- visual_spec must be a JSON object with type, title, and structured data/objects. Do not include image URLs or base64.
-- Supported visual_spec types: bar_chart, line_chart, pie_chart, table, process_diagram, town_map, floor_plan, before_after_map, timeline, simple_infographic.
+Return only valid JSON with `section_title`, `instructions`, and `passages` (Passage 1 = 13 questions, Passage 2 = 13 questions, Passage 3 = 14 questions; 40 questions total; each passage 700-900 words).
+{VISUAL_SPEC_JSON_GUIDE}
 """.strip()

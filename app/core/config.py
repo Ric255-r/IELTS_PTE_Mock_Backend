@@ -163,7 +163,7 @@ def get_deepseek_chat_model_flash() -> str:
   *
   * @return str Nama model DeepSeek.
   """
-  return os.getenv("DEEPSEEK_CHAT_MODEL_FLASH", "deepseek-v4-flash")
+  return os.getenv("DEEPSEEK_CHAT_MODEL_FLASH", "deepseek-flash")
 
 
 def get_max_prompt_context_chars() -> int:

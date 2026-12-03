@@ -20,6 +20,7 @@ class AIProvider(ABC):
     *,
     system_prompt: str,
     temperature: float = 0.4,
+    max_tokens: int = 8192,
   ) -> str:
     raise NotImplementedError
 
@@ -38,7 +39,9 @@ class DeepSeekProvider(AIProvider):
     *,
     system_prompt: str,
     temperature: float = 0.4,
+    max_tokens: int = 8192,
   ) -> str:
+    safe_max_tokens = max(512, min(8192, max_tokens))
     try:
       response = await asyncio.to_thread(
         self.client.chat.completions.create,
@@ -49,6 +52,7 @@ class DeepSeekProvider(AIProvider):
         ],
         stream=False,
         temperature=temperature,
+        max_tokens=safe_max_tokens,
         response_format={"type": "json_object"},
       )
     except APIStatusError as exc:

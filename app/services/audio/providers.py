@@ -1,7 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -25,6 +24,8 @@ class AudioRecommendationRequest:
   difficulty: str | None = None
   accent: str | None = None
   language: str = "en"
+  prefer_fresh: bool = True
+  render_full_audio: bool = False
 
 
 class AudioProvider(ABC):
@@ -36,7 +37,7 @@ class AudioProvider(ABC):
 
 
 class GeneratedTTSAudioProvider(AudioProvider):
-  """Creates original listening audio from an AI transcript and free TTS."""
+  """Creates original listening audio scripts (with structured 4 parts) and TTS audio."""
 
   def __init__(self, ai_service: AIService) -> None:
     self.ai_service = ai_service
@@ -45,9 +46,10 @@ class GeneratedTTSAudioProvider(AudioProvider):
   async def find_best_source(
     self, request: AudioRecommendationRequest
   ) -> AudioSources | None:
-    existing_source = await self._find_existing_generated_source(request)
-    if existing_source:
-      return existing_source
+    if not request.prefer_fresh:
+      existing_source = await self._find_existing_generated_source(request)
+      if existing_source:
+        return existing_source
 
     if edge_tts is None:
       raise HTTPException(
@@ -56,20 +58,25 @@ class GeneratedTTSAudioProvider(AudioProvider):
       )
 
     script = await self._generate_script(request)
-    filename = f"listening_{uuid4().hex}.mp3"
-    output_path = self.storage_dir / filename
-    self.storage_dir.mkdir(parents=True, exist_ok=True)
-
     voice = self._select_voice(script.accent or request.accent)
-    communicate = edge_tts.Communicate(script.transcript, voice=voice)
-    await communicate.save(str(output_path))
+    audio_url: str | None = None
+
+    if request.render_full_audio:
+      filename = f"listening_{uuid4().hex}.mp3"
+      output_path = self.storage_dir / filename
+      self.storage_dir.mkdir(parents=True, exist_ok=True)
+      communicate = edge_tts.Communicate(script.transcript, voice=voice)
+      await communicate.save(str(output_path))
+      audio_url = f"/storage/listening_generated/{filename}"
+
+    structured_parts = [part.model_dump() for part in script.parts] if script.parts else []
 
     return await AudioSources.create(
       title=script.title,
       topic=script.topic,
       source="TTS_GENERATED",
       source_url=None,
-      audio_url=f"/storage/listening_generated/{filename}",
+      audio_url=audio_url,
       transcript=script.transcript,
       transcript_source="AI_GENERATED_DEEPSEEK",
       duration_seconds=self._estimate_duration_seconds(script.transcript),
@@ -83,6 +90,7 @@ class GeneratedTTSAudioProvider(AudioProvider):
         "speaker_notes": script.speaker_notes,
         "generation_difficulty": request.difficulty,
         "generated_by": "GeneratedTTSAudioProvider",
+        "parts": structured_parts,
       },
       is_active=True,
     )
@@ -94,7 +102,9 @@ class GeneratedTTSAudioProvider(AudioProvider):
       is_active=True,
       language=request.language,
       source="TTS_GENERATED",
-    ).exclude(transcript=None).exclude(audio_url=None)
+    ).exclude(transcript=None)
+    if request.render_full_audio:
+      query = query.exclude(audio_url=None)
     if request.topic:
       query = query.filter(topic__icontains=request.topic)
     if request.accent:
@@ -118,17 +128,20 @@ class GeneratedTTSAudioProvider(AudioProvider):
       prompt,
       GeneratedListeningScript,
       system_prompt=(
-        "You are an IELTS and PTE listening-test script writer. "
-        "Create original, natural spoken-English scripts and return only valid JSON."
+        "You are an IELTS Academic listening-test script writer. "
+        "Create original, natural spoken-English scripts divided into 4 parts and return only valid JSON."
       ),
       temperature=0.45,
+      max_tokens=6000,
     )
 
   def _target_words(self, duration_seconds: int | None) -> int:
     if not duration_seconds:
-      return 750
-    estimated = int((duration_seconds / 60) * 135)
-    return max(900, min(1800, estimated))
+      return 1040
+    # Keep target safely centered around 960-1280 words (240-320 words/part),
+    # well away from validation boundaries.
+    estimated = int((duration_seconds / 60) * 110)
+    return max(960, min(1280, estimated))
 
   def _estimate_duration_seconds(self, transcript: str) -> int:
     return max(60, int((len(transcript.split()) / 135) * 60))
@@ -162,4 +175,3 @@ def _difficulty_to_ielts_band(difficulty: str | None) -> Decimal | None:
   if value == "HARD":
     return Decimal("8.0")
   return None
-
