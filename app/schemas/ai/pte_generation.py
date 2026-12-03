@@ -86,6 +86,50 @@ class PTEQuestionPayload(BaseModel):
   response_seconds: int | None = Field(default=None, ge=5, le=600)
   metadata: dict[str, Any] = Field(default_factory=dict)
 
+  @model_validator(mode="before")
+  @classmethod
+  def normalize_llm_field_aliases(cls, data: Any) -> Any:
+    if not isinstance(data, dict):
+      return data
+    normalized = dict(data)
+    if "question_type" not in normalized:
+      for alias in ("type", "item_type", "task_type"):
+        if normalized.get(alias):
+          normalized["question_type"] = normalized[alias]
+          break
+    if "question_text" not in normalized:
+      for alias in ("question", "prompt", "prompt_text", "text"):
+        if normalized.get(alias):
+          normalized["question_text"] = normalized[alias]
+          break
+    if "choices" not in normalized and isinstance(normalized.get("options"), list):
+      normalized["choices"] = normalized["options"]
+    if "correct_answer" not in normalized:
+      for alias in ("answer", "correct_answers", "answer_key"):
+        if normalized.get(alias) is not None:
+          normalized["correct_answer"] = normalized[alias]
+          break
+    if "audio_script" not in normalized:
+      for alias in ("transcript", "script", "spoken_text", "audio_transcript"):
+        if normalized.get(alias):
+          normalized["audio_script"] = normalized[alias]
+          break
+    if "response_mode" not in normalized and normalized.get("question_type"):
+      qt = str(normalized["question_type"]).upper()
+      if qt in {"READ_ALOUD", "REPEAT_SENTENCE", "DESCRIBE_IMAGE", "RETELL_LECTURE", "ANSWER_SHORT_QUESTION"}:
+        normalized["response_mode"] = "audio"
+      elif qt in {"SUMMARIZE_WRITTEN_TEXT", "WRITE_ESSAY", "SUMMARIZE_SPOKEN_TEXT"}:
+        normalized["response_mode"] = "essay"
+      elif qt in {"MCQ_MULTIPLE", "LISTENING_MCQ_MULTIPLE"}:
+        normalized["response_mode"] = "multiple_choice"
+      elif qt == "REORDER_PARAGRAPH":
+        normalized["response_mode"] = "reorder"
+      elif qt in {"MCQ_SINGLE", "LISTENING_MCQ_SINGLE", "HIGHLIGHT_CORRECT_SUMMARY", "SELECT_MISSING_WORD"}:
+        normalized["response_mode"] = "single_choice"
+      else:
+        normalized["response_mode"] = "single_choice" if normalized.get("choices") else "text"
+    return normalized
+
   @model_validator(mode="after")
   def validate_response_contract(self):
     # 1. Dictation synchronization: audio_script and correct_answer MUST be identical

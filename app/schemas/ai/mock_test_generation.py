@@ -43,6 +43,31 @@ class AIQuestion(BaseModel):
   metadata: dict[str, Any] = Field(default_factory=dict)
   visual_spec: VisualSpecDict | None = None
 
+  @model_validator(mode="before")
+  @classmethod
+  def normalize_llm_field_aliases(cls, data: Any) -> Any:
+    if not isinstance(data, dict):
+      return data
+    normalized = dict(data)
+    if "question_type" not in normalized:
+      for alias in ("type", "item_type"):
+        if normalized.get(alias):
+          normalized["question_type"] = normalized[alias]
+          break
+    if "question_text" not in normalized:
+      for alias in ("question", "prompt", "text"):
+        if normalized.get(alias):
+          normalized["question_text"] = normalized[alias]
+          break
+    if "choices" not in normalized and isinstance(normalized.get("options"), list):
+      normalized["choices"] = normalized["options"]
+    if "correct_answer" not in normalized:
+      for alias in ("answer", "answer_key"):
+        if normalized.get(alias) is not None:
+          normalized["correct_answer"] = normalized[alias]
+          break
+    return normalized
+
   @model_validator(mode="after")
   def validate_choices_and_visual(self):
     if self.question_type == QuestionType.MCQ:

@@ -9,6 +9,8 @@ PTE_SECTION_BATCH_COUNTS: dict[str, int] = {
 _COMPACT_JSON_RULE = (
   "Keep JSON compact: OMIT any optional keys whose value would be null "
   "(do NOT include null fields like reorder_items: null, visual_spec: null, etc.). "
+  'Every item in `questions` MUST use exact keys `"question_type"` (NOT `"type"`), '
+  '`"question_text"`, and `"response_mode"`. '
   'Return ONLY valid JSON with shape {"questions": [...]}'
 )
 
