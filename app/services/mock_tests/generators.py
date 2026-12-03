@@ -65,11 +65,15 @@ class BaseSectionGenerator:
   duration_minutes: int
   order_number: int
 
-  def __init__(self, ai_service: AIService, visual_service: VisualRenderService | None = None) -> None:
+  def __init__(
+    self, ai_service: AIService, visual_service: VisualRenderService | None = None
+  ) -> None:
     self.ai_service = ai_service
     self.visual_service = visual_service or VisualRenderService()
 
-  async def create_section(self, context: GenerationContext, instructions: str | None) -> TestSections:
+  async def create_section(
+    self, context: GenerationContext, instructions: str | None
+  ) -> TestSections:
     return await TestSections.create(
       mock_test=context.mock_test,
       section_type=self.section_type,
@@ -96,7 +100,9 @@ class BaseSectionGenerator:
   def _visual_spec_from_question(self, question: AIQuestion) -> dict[str, Any] | None:
     if question.visual_spec:
       return question.visual_spec
-    metadata_visual = question.metadata.get("visual_spec") if question.metadata else None
+    metadata_visual = (
+      question.metadata.get("visual_spec") if question.metadata else None
+    )
     return metadata_visual if isinstance(metadata_visual, dict) else None
 
   def _attach_visual_options(
@@ -179,7 +185,9 @@ def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]
   ]
 
 
-async def _synthesize_tts_mp3(transcript: str, voice: str = "en-US-JennyNeural") -> str | None:
+async def _synthesize_tts_mp3(
+  transcript: str, voice: str = "en-US-JennyNeural"
+) -> str | None:
   if edge_tts is None:
     return None
   storage_dir = BASE_DIR / "storage" / "listening_generated"
@@ -200,7 +208,9 @@ async def _create_tts_audio_source(
 ) -> AudioSources:
   voice = str((base_source.metadata or {}).get("voice") or "en-US-JennyNeural")
   spoken_text = (transcript or base_source.transcript or title).strip()
-  audio_url = await _synthesize_tts_mp3(spoken_text, voice=voice) or base_source.audio_url
+  audio_url = (
+    await _synthesize_tts_mp3(spoken_text, voice=voice) or base_source.audio_url
+  )
 
   duration_seconds = max(8, int((len(spoken_text.split()) / 135) * 60))
   return await AudioSources.create(
@@ -217,7 +227,11 @@ async def _create_tts_audio_source(
     ielts_band=base_source.ielts_band or Decimal("6.5"),
     language=base_source.language,
     license=base_source.license,
-    metadata={**(base_source.metadata or {}), **metadata, "parent_audio_source_id": base_source.id},
+    metadata={
+      **(base_source.metadata or {}),
+      **metadata,
+      "parent_audio_source_id": base_source.id,
+    },
     is_active=True,
   )
 
@@ -289,7 +303,7 @@ class ReadingGenerator(BaseSectionGenerator):
         SingleReadingPassageAIResponse,
         system_prompt=SYSTEM_PROMPT,
         temperature=0.45,
-        max_tokens=5000,
+        max_tokens=8000,
       )
       passage = resp.passage
       if len(passage.questions) != q_count:
@@ -353,7 +367,9 @@ class ListeningGenerator(BaseSectionGenerator):
   duration_minutes = 30
   order_number = 1
 
-  def __init__(self, ai_service: AIService, audio_service: AudioRecommendationService) -> None:
+  def __init__(
+    self, ai_service: AIService, audio_service: AudioRecommendationService
+  ) -> None:
     super().__init__(ai_service)
     self.audio_service = audio_service
 
@@ -418,7 +434,9 @@ class ListeningGenerator(BaseSectionGenerator):
 
     order_number = 1
     for listening_part in sorted(part_payloads, key=lambda item: item.part_number):
-      part_audio_source = part_audio_sources.get(listening_part.part_number, audio_source)
+      part_audio_source = part_audio_sources.get(
+        listening_part.part_number, audio_source
+      )
       for question in listening_part.questions:
         options = self._question_options(question)
         metadata = dict(options.get("metadata") or {})
@@ -472,9 +490,17 @@ class WritingGenerator(BaseSectionGenerator):
         word_limit=task.word_limit,
       )
       options = self._attach_visual_options(
-        {"task_type": task.task_type, "word_limit": task.word_limit, "response_mode": "essay"},
+        {
+          "task_type": task.task_type,
+          "word_limit": task.word_limit,
+          "response_mode": "essay",
+        },
         task.visual_spec,
-      ) or {"task_type": task.task_type, "word_limit": task.word_limit, "response_mode": "essay"}
+      ) or {
+        "task_type": task.task_type,
+        "word_limit": task.word_limit,
+        "response_mode": "essay",
+      }
 
       question_text = task.prompt_text
       if task.visual_description and not options.get("visual_image_url"):
@@ -517,7 +543,9 @@ class SpeakingGenerator(BaseSectionGenerator):
         preparation_seconds=speaking_prompt.preparation_seconds,
         speaking_seconds=speaking_prompt.speaking_seconds,
       )
-      follow_ups = "\n".join(f"- {item}" for item in speaking_prompt.follow_up_questions)
+      follow_ups = "\n".join(
+        f"- {item}" for item in speaking_prompt.follow_up_questions
+      )
       question_text = speaking_prompt.prompt_text
       if follow_ups:
         question_text = f"{question_text}\n\nFollow-up questions:\n{follow_ups}"
@@ -539,10 +567,17 @@ class SpeakingGenerator(BaseSectionGenerator):
 
 
 class BasePTESectionGenerator(BaseSectionGenerator):
-  VOICES = ("en-US-JennyNeural", "en-GB-RyanNeural", "en-AU-NatashaNeural", "en-CA-ClaraNeural")
+  VOICES = (
+    "en-US-JennyNeural",
+    "en-GB-RyanNeural",
+    "en-AU-NatashaNeural",
+    "en-CA-ClaraNeural",
+  )
 
   async def generate(self, context: GenerationContext) -> TestSections:
-    prompt = build_pte_section_prompt(self.section_type, context.difficulty, context.topic)
+    prompt = build_pte_section_prompt(
+      self.section_type, context.difficulty, context.topic
+    )
     payload: PTESectionPayload = await self.ai_service.generate_schema(
       prompt,
       PTESectionPayload,
@@ -581,9 +616,8 @@ class BasePTESectionGenerator(BaseSectionGenerator):
     order_number: int,
   ) -> None:
     options = self._pte_question_options(question, order_number)
-    if (
-      question.question_type == PTEQuestionType.DESCRIBE_IMAGE
-      and not options.get("visual_image_url")
+    if question.question_type == PTEQuestionType.DESCRIBE_IMAGE and not options.get(
+      "visual_image_url"
     ):
       raise SectionGenerationError(
         f"Failed to render visual image for DESCRIBE_IMAGE item {order_number}: "
@@ -645,7 +679,9 @@ class BasePTESectionGenerator(BaseSectionGenerator):
       order_number=order_number,
     )
 
-  def _pte_question_options(self, question: PTEQuestionPayload, order_number: int) -> dict[str, Any]:
+  def _pte_question_options(
+    self, question: PTEQuestionPayload, order_number: int
+  ) -> dict[str, Any]:
     metadata = dict(question.metadata or {})
     metadata.update(
       {

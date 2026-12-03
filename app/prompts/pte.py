@@ -1,12 +1,23 @@
 from app.prompts.visual_guide import VISUAL_SPEC_JSON_GUIDE
 
+JSON_SAFETY_RULE = (
+  "\nJSON safety rules:\n"
+  "- Escape all line breaks inside strings as \\n.\n"
+  "- NEVER use unescaped double quotes (\") inside `question_text`, `audio_script`, or `model_answer`; use single quotes (') instead if quoting speech or terms.\n"
+  "- Ensure the JSON object is complete and properly closed."
+)
+
 
 def build_pte_section_prompt(
   section_type: str,
   difficulty: str,
   topic: str | None = None,
 ) -> str:
-  topic_line = f"Academic topic theme: {topic}." if topic else "Use varied, realistic PTE Academic university/science/society topics."
+  topic_line = (
+    f"Academic topic theme: {topic}."
+    if topic
+    else "Use varied, realistic PTE Academic university/science/society topics."
+  )
 
   if section_type == "SPEAKING_WRITING":
     return f"""
@@ -59,6 +70,7 @@ Rules for `SPEAKING_WRITING` (create 7 items in this order):
    - `model_answer` contains a high-scoring 220-260 word essay.
 
 {VISUAL_SPEC_JSON_GUIDE}
+{JSON_SAFETY_RULE}
 """.strip()
 
   if section_type == "READING":
@@ -100,6 +112,7 @@ Rules for `READING` (create 6 items):
 3. 1 `REORDER_PARAGRAPH` (`response_mode`: `"reorder"`): `question_text`: `"Restore the original order of the paragraph sentences below."`, `reorder_items` containing 4 or 5 shuffled sentences, and `correct_order` containing the exact same strings in logical order.
 4. 2 `READING_FILL_BLANKS` (`response_mode`: `"text"`): 80-120 word passage in `question_text` with 3 numbered blanks `(1) ____`, `(2) ____`, `(3) ____` and a word bank in the text; set `correct_answer` as a list of the exact missing words in order, e.g. `["word1", "word2", "word3"]` (and instruct user to separate answers with ` | ` or `, `).
 5. 1 `READING_WRITING_FILL_BLANKS` (`response_mode`: `"single_choice"` or `"text"`): short academic text with missing collocation/grammar words.
+{JSON_SAFETY_RULE}
 """.strip()
 
   return f"""
@@ -145,15 +158,21 @@ Rules for `LISTENING` (create 7 items — EVERY item MUST have its own original 
    - `audio_script` MUST be ONE clear academic sentence of 9 to 15 words (e.g. `"Undergraduate students must submit their laboratory reports before Friday afternoon."`).
    - `correct_answer` MUST be the EXACT same sentence as `audio_script`!
    - `question_text` MUST ONLY be `"Listen to the recording and type the sentence exactly as you hear it."` (NEVER include the dictation sentence in `question_text`!).
+{JSON_SAFETY_RULE}
 """.strip()
 
 
-def build_pte_mock_test_prompt(difficulty: str, topic: str | None, transcript: str) -> str:
-  topic_line = f"Topic family: {topic}." if topic else "Choose realistic PTE Academic topics."
+def build_pte_mock_test_prompt(
+  difficulty: str, topic: str | None, transcript: str
+) -> str:
+  topic_line = (
+    f"Topic family: {topic}." if topic else "Choose realistic PTE Academic topics."
+  )
   return f"""
 Generate a PTE Academic mock test package ({difficulty}). {topic_line}
 Reference transcript:
 {transcript}
 Return valid JSON with `sections`: SPEAKING_WRITING, READING, LISTENING.
 {VISUAL_SPEC_JSON_GUIDE}
+{JSON_SAFETY_RULE}
 """.strip()
