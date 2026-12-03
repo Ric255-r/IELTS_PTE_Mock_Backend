@@ -12,4 +12,6 @@ __pycache__/
 .vscode/
 storage/logs/*.log
 storage/study_materials
+storage/listening_generated
+storage/mock_visuals
 utils/programs/Tesseract-OCR/*
