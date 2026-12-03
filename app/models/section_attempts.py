@@ -17,6 +17,11 @@ class SectionAttempts(AuditableModel):
     
     # Opsi: 'NOT_STARTED', 'IN_PROGRESS', 'COMPLETED'
     status = fields.CharField(max_length=20, default="NOT_STARTED")
+
+    current_question_id = fields.BigIntField(null=True)
+    remaining_seconds = fields.IntField(null=True)
+    timer_started_at = fields.DatetimeField(null=True)
+    last_activity_at = fields.DatetimeField(null=True)
     
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)

@@ -1,4 +1,4 @@
-﻿from app.models.audit_log import AuditLog
+from app.models.audit_log import AuditLog
 from app.models.user import User
 from app.models.study_materials import (
   StudyMaterials,
@@ -38,6 +38,7 @@ from app.models.audio_sources import AudioSources
 from app.models.reading_passages import ReadingPassages
 from app.models.writing_tasks import WritingTasks
 from app.models.speaking_prompts import SpeakingPrompts
+from app.models.app_settings import AppSettings
 
 __all__ = [
   "AuditLog",
@@ -78,4 +79,5 @@ __all__ = [
   "ReadingPassages",
   "WritingTasks",
   "SpeakingPrompts",
+  "AppSettings",
 ]

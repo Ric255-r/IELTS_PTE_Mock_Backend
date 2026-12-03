@@ -1,23 +1,46 @@
-import os
-import json
 import asyncio
+from datetime import datetime
 from decimal import Decimal
-import speech_recognition as sr
+import os
+
 from fastapi import HTTPException
-from openai import OpenAI, APIStatusError
+import speech_recognition as sr
 
-from app.core.config import (
-  get_deepseek_api_key,
-  get_deepseek_base_url,
-  get_deepseek_chat_model,
-)
-from app.core.deepseek_errors import raise_deepseek_http_exception
-from app.core.serializer import escape_raw_latex_json
 from app.models import MockTestAttempts, UserAnswers
+from app.prompts.grading import (
+  build_speaking_grading_prompt,
+  build_writing_grading_prompt,
+)
+from app.schemas.ai.grading import AIGradingResponse
+from app.services.ai.providers import get_default_ai_provider
+from app.services.ai.retry import RetryService
+from app.services.ai.service import AIService
+from app.services.mock_tests.scoring import (
+  compute_ielts_writing_score,
+  evaluate_objective_answer,
+  normalize_exam_score,
+  pte_item_score_from_credit,
+  question_response_mode,
+  round_ielts_band,
+  round_pte_score,
+)
 
-# Kunci concurrency untuk AI
+import weakref
+
+# Kunci concurrency untuk AI (loop-safe untuk Python 3.10 + Uvicorn / test loops)
 AI_GRADING_CONCURRENCY = 3
-ai_grading_semaphore = asyncio.Semaphore(AI_GRADING_CONCURRENCY)
+_ai_grading_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+  weakref.WeakKeyDictionary()
+)
+
+
+def _get_ai_grading_semaphore() -> asyncio.Semaphore:
+  loop = asyncio.get_running_loop()
+  sem = _ai_grading_semaphores.get(loop)
+  if sem is None:
+    sem = asyncio.Semaphore(AI_GRADING_CONCURRENCY)
+    _ai_grading_semaphores[loop] = sem
+  return sem
 
 IELTS_OBJECTIVE_BAND_TABLE: tuple[tuple[int, Decimal], ...] = (
   (39, Decimal("9.0")),
@@ -40,13 +63,13 @@ IELTS_OBJECTIVE_BAND_TABLE: tuple[tuple[int, Decimal], ...] = (
 )
 
 
-def _scaled_correct_count(correct_count: int, total_answers: int, target_total: int = 40) -> int:
+def _scaled_correct_count(correct_count: int | float, total_answers: int, target_total: int = 40) -> int:
   if total_answers <= 0:
     return 0
-  return round((correct_count / total_answers) * target_total)
+  return round((float(correct_count) / total_answers) * target_total)
 
 
-def _ielts_objective_score(correct_count: int, total_answers: int) -> tuple[Decimal, int]:
+def _ielts_objective_score(correct_count: int | float, total_answers: int) -> tuple[Decimal, int]:
   scaled_correct = _scaled_correct_count(correct_count, total_answers)
   for minimum_correct, band in IELTS_OBJECTIVE_BAND_TABLE:
     if scaled_correct >= minimum_correct:
@@ -54,17 +77,8 @@ def _ielts_objective_score(correct_count: int, total_answers: int) -> tuple[Deci
   return Decimal("0.0"), scaled_correct
 
 
-def _pte_objective_score(correct_count: int, total_answers: int) -> Decimal:
-  if total_answers <= 0:
-    return Decimal("10")
-  raw_score = 10 + ((correct_count / total_answers) * 80)
-  return Decimal(str(round(raw_score)))
-
-
-def _normalize_overall_score(score: Decimal, test_type: str) -> Decimal:
-  if test_type.upper() == "IELTS":
-    return Decimal(str(round(float(score) * 2) / 2))
-  return Decimal(str(round(float(score))))
+def _minimum_subjective_score(test_type: str) -> Decimal:
+  return Decimal("10.00") if test_type.upper() == "PTE" else Decimal("0.00")
 
 
 def transcribe_audio(audio_path: str) -> str:
@@ -77,9 +91,7 @@ def transcribe_audio(audio_path: str) -> str:
   recognizer = sr.Recognizer()
   try:
     with sr.AudioFile(audio_path) as source:
-      # Rekam seluruh data audio
       audio_data = recognizer.record(source)
-      # Transkripsi audio (menggunakan bahasa Inggris untuk IELTS/PTE)
       text = recognizer.recognize_google(audio_data, language="en-US")
       return text
   except sr.UnknownValueError:
@@ -96,286 +108,169 @@ def transcribe_audio(audio_path: str) -> str:
     return ""
 
 
-def _remove_markdown_json_fence(content: str) -> str:
-  cleaned = content.strip()
-  if not cleaned.startswith("```"):
-    return cleaned
-  lines = cleaned.splitlines()
-  if lines and lines[0].strip().startswith("```"):
-    lines = lines[1:]
-  if lines and lines[-1].strip() == "```":
-    lines = lines[:-1]
-  return "\n".join(lines).strip()
+def _get_grading_ai_service() -> AIService:
+  return AIService(get_default_ai_provider(), RetryService(max_attempts=3, base_delay_seconds=1.0))
 
 
-def _parse_ai_json(content: str) -> dict:
-  cleaned_content = _remove_markdown_json_fence(content)
-  fixed_content = escape_raw_latex_json(cleaned_content)
-  try:
-    return json.loads(fixed_content)
-  except json.JSONDecodeError as exc:
-    print("JSON Decode Error raw content:", content)
-    raise HTTPException(
-      status_code=502, detail="Format penilaian AI tidak valid (JSON Decode Error)."
-    ) from exc
+async def _request_ai_grading(prompt: str) -> AIGradingResponse:
+  return await _get_grading_ai_service().generate_schema(
+    prompt,
+    AIGradingResponse,
+    system_prompt="You are a professional IELTS and PTE academic examiner. Answer exactly with valid JSON.",
+    temperature=0.2,
+  )
 
 
-def _request_deepseek_grading(prompt: str) -> dict:
-  api_key = get_deepseek_api_key()
-  if not api_key:
-    raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY is not configured")
-
-  client = OpenAI(api_key=api_key, base_url=get_deepseek_base_url())
-  try:
-    response = client.chat.completions.create(
-      model=get_deepseek_chat_model(),
-      messages=[
-        {
-          "role": "system",
-          "content": "You are a professional IELTS and PTE academic examiner. Answer exactly with JSON.",
-        },
-        {"role": "user", "content": prompt},
-      ],
-      stream=False,
-    )
-    content = response.choices[0].message.content
-    if not content:
-      raise HTTPException(status_code=502, detail="AI returned empty grading response")
-    return _parse_ai_json(content)
-  except APIStatusError as exc:
-    raise_deepseek_http_exception(exc)
-
-
-def _build_writing_grading_prompt(
-  question_text: str, essay_answer: str, test_type: str
-) -> str:
-  if test_type.upper() == "IELTS":
-    return f"""
-        Evaluate the following IELTS writing response based on official IELTS descriptors.
-        Task/Question:
-        {question_text}
-
-        User Response:
-        {essay_answer}
-
-        Provide a detailed evaluation and band scores for:
-        1. Task Achievement / Task Response (score 0.0 - 9.0)
-        2. Coherence and Cohesion (score 0.0 - 9.0)
-        3. Lexical Resource (score 0.0 - 9.0)
-        4. Grammatical Range and Accuracy (score 0.0 - 9.0)
-
-        Calculate the overall score as the average of the four sub-scores, rounded to the nearest half-band (e.g., 6.0, 6.5, 7.0). The overall score must be between 0.0 and 9.0.
-
-        Provide the feedback in Indonesian.
-        Return ONLY a valid JSON object matching this schema:
-        {{
-        "overall_score": 7.0,
-        "feedback": "...",
-        "breakdown": {{
-            "task_response": {{ "score": 7.0, "feedback": "..." }},
-            "coherence_cohesion": {{ "score": 6.5, "feedback": "..." }},
-            "lexical_resource": {{ "score": 7.0, "feedback": "..." }},
-            "grammatical_accuracy": {{ "score": 7.5, "feedback": "..." }}
-        }}
-        }}
-    """
-  else:  # PTE
-    return f"""
-        Evaluate the following PTE Academic writing response based on official PTE guidelines.
-        Task/Question:
-        {question_text}
-
-        User Response:
-        {essay_answer}
-
-        Provide a detailed evaluation and scores for:
-        1. Content (score 0.0 - 3.0)
-        2. Form (score 0.0 - 2.0)
-        3. Grammar (score 0.0 - 2.0)
-        4. Vocabulary (score 0.0 - 2.0)
-        5. Spelling (score 0.0 - 2.0)
-        6. Written Discourse (score 0.0 - 2.0)
-
-        Calculate the overall score out of 90, matching the PTE Academic scale (10 to 90). (Formulate the sub-scores and scale the score proportionally to fit 10-90, where 90 is perfect, and 10 is the base score).
-
-        Provide the feedback in Indonesian.
-        Return ONLY a valid JSON object matching this schema:
-        {{
-        "overall_score": 65.0,
-        "feedback": "...",
-        "breakdown": {{
-            "content": {{ "score": 2.5, "feedback": "..." }},
-            "form": {{ "score": 2.0, "feedback": "..." }},
-            "grammar": {{ "score": 1.5, "feedback": "..." }},
-            "vocabulary": {{ "score": 2.0, "feedback": "..." }},
-            "spelling": {{ "score": 2.0, "feedback": "..." }},
-            "written_discourse": {{ "score": 1.5, "feedback": "..." }}
-        }}
-        }}
-    """
-
-
-def _build_speaking_grading_prompt(
-  question_text: str, transcription: str, test_type: str
-) -> str:
-  if test_type.upper() == "IELTS":
-    return f"""
-Evaluate the following IELTS speaking response transcript based on official IELTS speaking descriptors.
-Note: The response was transcribed from audio using Speech-to-Text. Treat spelling/transcription errors leniently, focusing on grammar and coherence.
-
-Task/Question:
-{question_text}
-
-Transcribed Speech:
-{transcription}
-
-Provide a detailed evaluation and band scores for:
-1. Fluency and Coherence (score 0.0 - 9.0)
-2. Lexical Resource (score 0.0 - 9.0)
-3. Grammatical Range and Accuracy (score 0.0 - 9.0)
-4. Pronunciation (score 0.0 - 9.0) - estimate based on the clarity, phonetics indicated by standard STT output, and syntax.
-
-Calculate the overall score as the average of the four sub-scores, rounded to the nearest half-band (e.g., 6.0, 6.5, 7.0). The overall score must be between 0.0 and 9.0.
-
-Provide the feedback in Indonesian.
-Return ONLY a valid JSON object matching this schema:
-{{
-  "overall_score": 6.5,
-  "feedback": "...",
-  "breakdown": {{
-    "fluency_coherence": {{ "score": 6.5, "feedback": "..." }},
-    "lexical_resource": {{ "score": 6.0, "feedback": "..." }},
-    "grammatical_accuracy": {{ "score": 7.0, "feedback": "..." }},
-    "pronunciation": {{ "score": 6.5, "feedback": "..." }}
-  }}
-}}
-"""
-  else:  # PTE
-    return f"""
-Evaluate the following PTE Academic speaking response transcript based on official PTE guidelines.
-Note: The response was transcribed from audio using Speech-to-Text.
-
-Task/Question:
-{question_text}
-
-Transcribed Speech:
-{transcription}
-
-Provide a detailed evaluation and scores for:
-1. Oral Fluency (score 0.0 - 5.0)
-2. Pronunciation (score 0.0 - 5.0)
-3. Content Accuracy (score 0.0 - 5.0)
-
-Calculate the overall score out of 90, matching the PTE Academic scale (10 to 90). (Formulate the sub-scores and scale the score proportionally to fit 10-90, where 90 is perfect, and 10 is the base score).
-
-Provide the feedback in Indonesian.
-Return ONLY a valid JSON object matching this schema:
-{{
-  "overall_score": 58.0,
-  "feedback": "...",
-  "breakdown": {{
-    "oral_fluency": {{ "score": 4.0, "feedback": "..." }},
-    "pronunciation": {{ "score": 3.5, "feedback": "..." }},
-    "content": {{ "score": 4.0, "feedback": "..." }}
-  }}
-}}
-"""
-
-
-async def evaluate_writing_async(user_answer_id: int):
+async def evaluate_writing_async(user_answer_id: int) -> None:
   """
-  Proses penilaian essay menulis secara asinkron.
+  Proses penilaian essay menulis secara asinkron setelah ujian disubmit.
   """
   answer = (
     await UserAnswers.filter(id=user_answer_id)
-    .prefetch_related("question", "section_attempt__test_attempt__mock_test")
+    .prefetch_related("question__writing_task", "section_attempt__test_attempt__mock_test")
     .first()
   )
   if not answer:
     return
 
   question = answer.question
-  test_type = answer.section_attempt.test_attempt.mock_test.test_type
+  test_type = answer.section_attempt.test_attempt.mock_test.test_type.upper()
+  min_score = _minimum_subjective_score(test_type)
+
+  essay_text = (answer.user_answer_text or "").strip()
+  if not essay_text:
+    answer.score = min_score
+    answer.grading_status = "FAILED"
+    answer.ai_feedback = "Jawaban kosong. Sistem memberi skor minimum karena tidak ada respons yang dikirim."
+    await answer.save()
+    await calculate_overall_score(answer.section_attempt.test_attempt_id)
+    return
+
+  answer.grading_status = "GRADING"
+  await answer.save()
+
+  options = question.options or {}
+  writing_task = getattr(question, "writing_task", None)
+  word_limit = (
+    getattr(writing_task, "word_limit", None)
+    or options.get("word_limit")
+  )
+  visual_description = getattr(writing_task, "visual_description", None)
+  model_answer = (
+    getattr(writing_task, "model_answer", None)
+    or options.get("model_answer")
+    or question.sample_answer
+  )
 
   try:
-    async with ai_grading_semaphore:
-      prompt = _build_writing_grading_prompt(
-        question.question_text, answer.user_answer_text, test_type
+    async with _get_ai_grading_semaphore():
+      prompt = build_writing_grading_prompt(
+        question.question_text,
+        essay_text,
+        test_type,
+        question_type=question.question_type,
+        word_limit=int(word_limit) if isinstance(word_limit, int) else None,
+        visual_description=visual_description,
+        model_answer=model_answer,
       )
-      result = await asyncio.to_thread(_request_deepseek_grading, prompt)
+      result = await _request_ai_grading(prompt)
 
-    answer.score = Decimal(str(result.get("overall_score", 0)))
-    # Format feedback gabungan dari sub-scores
+    answer.score = result.resolved_overall_score(test_type)
     feedback_details = []
-    for key, val in result.get("breakdown", {}).items():
+    for key, val in result.breakdown.items():
       name = key.replace("_", " ").title()
-      feedback_details.append(
-        f"**{name} (Score: {val.get('score')})**: {val.get('feedback')}"
-      )
+      feedback_details.append(f"**{name} (Score: {val.score})**: {val.feedback}")
 
-    answer.ai_feedback = f"{result.get('feedback')}\n\n" + "\n\n".join(feedback_details)
+    answer.ai_feedback = (
+      f"{result.feedback}\n\n" + "\n\n".join(feedback_details)
+      if feedback_details
+      else result.feedback
+    )
+    answer.grading_status = "GRADED"
     await answer.save()
+    await calculate_overall_score(answer.section_attempt.test_attempt_id)
   except Exception as exc:
     print(f"Error grading writing: {exc}")
-    answer.score = Decimal("0.00")
+    answer.score = min_score
     answer.ai_feedback = f"Koreksi AI gagal: {str(exc)}"
+    answer.grading_status = "FAILED"
     await answer.save()
+    await calculate_overall_score(answer.section_attempt.test_attempt_id)
 
 
-async def evaluate_speaking_async(user_answer_id: int, audio_path: str):
+async def evaluate_speaking_async(user_answer_id: int, audio_path: str) -> None:
   """
-  Proses penilaian rekaman berbicara secara asinkron.
+  Proses penilaian rekaman berbicara secara asinkron setelah ujian disubmit.
   """
   answer = (
     await UserAnswers.filter(id=user_answer_id)
-    .prefetch_related("question", "section_attempt__test_attempt__mock_test")
+    .prefetch_related(
+      "question__speaking_prompt",
+      "question__audio_source",
+      "section_attempt__test_attempt__mock_test",
+    )
     .first()
   )
   if not answer:
     return
 
   question = answer.question
-  test_type = answer.section_attempt.test_attempt.mock_test.test_type
+  test_type = answer.section_attempt.test_attempt.mock_test.test_type.upper()
+  min_score = _minimum_subjective_score(test_type)
+  answer.grading_status = "GRADING"
+  await answer.save()
 
   try:
-    # 1. Transkripsi audio menggunakan library SpeechRecognition
     transcription = await asyncio.to_thread(transcribe_audio, audio_path)
-    answer.user_answer_text = (
-      transcription if transcription else "[Suara tidak terdeteksi]"
-    )
+    answer.user_answer_text = transcription if transcription else "[Suara tidak terdeteksi]"
 
     if not transcription:
-      answer.score = Decimal("0.00")
-      answer.ai_feedback = "Koreksi gagal karena AI tidak dapat mendeteksi atau merekam suara Anda dengan jelas."
+      answer.score = min_score
+      answer.grading_status = "FAILED"
+      answer.ai_feedback = "Koreksi gagal karena sistem tidak dapat mendeteksi suara Anda dengan jelas."
       await answer.save()
+      await calculate_overall_score(answer.section_attempt.test_attempt_id)
       return
 
-    # 2. Kirim transkrip ke DeepSeek untuk penilaian
-    async with ai_grading_semaphore:
-      prompt = _build_speaking_grading_prompt(
-        question.question_text, transcription, test_type
+    audio_source = getattr(question, "audio_source", None)
+    reference_text = getattr(audio_source, "transcript", None) or question.sample_answer
+
+    async with _get_ai_grading_semaphore():
+      prompt = build_speaking_grading_prompt(
+        question.question_text,
+        transcription,
+        test_type,
+        question_type=question.question_type,
+        reference_text=reference_text,
       )
-      result = await asyncio.to_thread(_request_deepseek_grading, prompt)
+      result = await _request_ai_grading(prompt)
 
-    answer.score = Decimal(str(result.get("overall_score", 0)))
-
+    answer.score = result.resolved_overall_score(test_type)
     feedback_details = []
-    for key, val in result.get("breakdown", {}).items():
+    for key, val in result.breakdown.items():
       name = key.replace("_", " ").title()
-      feedback_details.append(
-        f"**{name} (Score: {val.get('score')})**: {val.get('feedback')}"
-      )
+      feedback_details.append(f"**{name} (Score: {val.score})**: {val.feedback}")
 
-    answer.ai_feedback = f"{result.get('feedback')}\n\n" + "\n\n".join(feedback_details)
+    answer.ai_feedback = (
+      f"{result.feedback}\n\n" + "\n\n".join(feedback_details)
+      if feedback_details
+      else result.feedback
+    )
+    answer.grading_status = "GRADED"
     await answer.save()
+    await calculate_overall_score(answer.section_attempt.test_attempt_id)
   except Exception as exc:
     print(f"Error grading speaking: {exc}")
-    answer.score = Decimal("0.00")
+    answer.score = min_score
     answer.ai_feedback = f"Koreksi AI gagal: {str(exc)}"
+    answer.grading_status = "FAILED"
     await answer.save()
+    await calculate_overall_score(answer.section_attempt.test_attempt_id)
 
 
-def _build_attempt_feedback_summary(attempt: MockTestAttempts, test_type: str, pending_ai_grading: bool) -> str:
+def _build_attempt_feedback_summary(
+  attempt: MockTestAttempts, test_type: str, pending_ai_grading: bool
+) -> str:
   completed_intro = (
     "Skor sementara berdasarkan bagian yang sudah selesai dinilai:"
     if pending_ai_grading
@@ -403,11 +298,16 @@ def _build_attempt_feedback_summary(attempt: MockTestAttempts, test_type: str, p
       elif score_value < 58:
         weak_sections.append(section_attempt.section_type)
 
-    objective_answers = [answer for answer in section_attempt.answers if answer.is_correct is not None]
+    objective_answers = [
+      answer
+      for answer in section_attempt.answers
+      if getattr(answer, "grading_status", "NOT_REQUIRED") == "NOT_REQUIRED"
+      and answer.is_correct is not None
+    ]
     if objective_answers:
       wrong_count = sum(1 for answer in objective_answers if answer.is_correct is False)
       if wrong_count:
-        objective_gaps.append(f"{section_attempt.section_type}: {wrong_count} jawaban objektif salah")
+        objective_gaps.append(f"{section_attempt.section_type}: {wrong_count} jawaban objektif belum tepat")
 
   recommendation_lines = []
   if weak_sections:
@@ -434,18 +334,38 @@ def _build_attempt_feedback_summary(attempt: MockTestAttempts, test_type: str, p
   )
 
 
-async def calculate_overall_score(attempt_id: int):
+def _resolve_objective_credit(ans: UserAnswers) -> Decimal:
+  question = getattr(ans, "question", None)
+  if question is not None:
+    eval_res = evaluate_objective_answer(
+      response_mode=question_response_mode(question),
+      options=question.options,
+      sample_answer=question.sample_answer,
+      user_answer_text=ans.user_answer_text,
+    )
+    if eval_res.credit is not None:
+      return eval_res.credit
+  return Decimal("1") if ans.is_correct is True else Decimal("0")
+
+
+async def calculate_overall_score(attempt_id: int) -> None:
   """
-  Menghitung skor attempt user-only.
-  IELTS Reading/Listening memakai konversi band 40 soal.
-  PTE dapat berisi section campuran: objective items + AI-graded essay/audio items.
+  Menghitung skor attempt user-only setelah ujian disubmit (GRADING / COMPLETED).
+  - Tidak pernah mengubah attempt yang masih IN_PROGRESS.
+  - IELTS Reading/Listening memakai konversi band 40 soal; Writing memakai bobot 1/3 Task 1 & 2/3 Task 2;
+    pembulatan band mengikuti aturan resmi IELTS (ROUND_HALF_UP ke 0.5 terdekat).
+  - PTE memakai rata-rata per item pada skala 10-90 (termasuk partial credit objektif).
   """
   attempt = (
     await MockTestAttempts.filter(id=attempt_id)
-    .prefetch_related("mock_test", "section_attempts__answers")
+    .prefetch_related("mock_test", "section_attempts__answers__question")
     .first()
   )
   if not attempt:
+    return
+
+  # Guard kritis: jangan pernah mengunci atau mengubah status attempt yang masih sedang dikerjakan!
+  if attempt.status == "IN_PROGRESS":
     return
 
   test_type = attempt.mock_test.test_type.upper()
@@ -458,12 +378,12 @@ async def calculate_overall_score(attempt_id: int):
       continue
 
     if test_type == "IELTS" and section_attempt.section_type in ["READING", "LISTENING"]:
-      correct_count = sum(1 for ans in answers if ans.is_correct is True)
+      exact_correct = sum(1 for ans in answers if ans.is_correct is True)
       total_answers = len(answers)
-      score, scaled_correct = _ielts_objective_score(correct_count, total_answers)
+      score, scaled_correct = _ielts_objective_score(exact_correct, total_answers)
       section_attempt.score = score
       section_attempt.feedback = (
-        f"Benar {correct_count} dari {total_answers} soal. "
+        f"Benar {exact_correct} dari {total_answers} soal. "
         f"Estimasi konversi IELTS: {scaled_correct}/40 = band {score}."
       )
       section_attempt.status = "COMPLETED"
@@ -471,51 +391,85 @@ async def calculate_overall_score(attempt_id: int):
       section_scores.append(section_attempt.score)
       continue
 
-    objective_answers = [ans for ans in answers if ans.is_correct is not None]
-    ai_scored_answers = [ans for ans in answers if ans.score is not None]
-    unresolved_answers = [ans for ans in answers if ans.is_correct is None and ans.score is None]
+    objective_answers = [
+      ans
+      for ans in answers
+      if getattr(ans, "grading_status", "NOT_REQUIRED") == "NOT_REQUIRED"
+      and ans.is_correct is not None
+    ]
+    ai_scored_answers = [
+      ans
+      for ans in answers
+      if getattr(ans, "grading_status", "NOT_REQUIRED") != "NOT_REQUIRED"
+      and ans.score is not None
+    ]
+    unresolved_answers = [
+      ans
+      for ans in answers
+      if getattr(ans, "grading_status", "NOT_REQUIRED") in {"PENDING", "GRADING"}
+      and ans.score is None
+    ]
 
     if unresolved_answers:
       pending_ai_grading = True
       section_attempt.status = "IN_PROGRESS"
       section_attempt.feedback = "Sebagian jawaban masih dinilai oleh AI."
 
-    score_parts: list[Decimal] = []
-    if objective_answers:
-      correct_count = sum(1 for ans in objective_answers if ans.is_correct is True)
-      total_objective = len(objective_answers)
-      if test_type == "IELTS":
-        objective_score, scaled_correct = _ielts_objective_score(correct_count, total_objective)
-        objective_feedback = (
-          f"Benar {correct_count} dari {total_objective} soal objektif. "
-          f"Estimasi konversi IELTS: {scaled_correct}/40 = band {objective_score}."
+    if test_type == "IELTS":
+      if section_attempt.section_type == "WRITING" and ai_scored_answers:
+        task_pairs = [
+          (getattr(ans.question, "order_number", None), Decimal(str(ans.score)))
+          for ans in ai_scored_answers
+        ]
+        section_attempt.score = compute_ielts_writing_score(task_pairs)
+      elif ai_scored_answers:
+        avg_ai = sum((Decimal(str(ans.score)) for ans in ai_scored_answers), Decimal("0")) / Decimal(
+          len(ai_scored_answers)
         )
+        section_attempt.score = round_ielts_band(avg_ai)
+      elif objective_answers:
+        exact_correct = sum(1 for ans in objective_answers if ans.is_correct is True)
+        score, _ = _ielts_objective_score(exact_correct, len(objective_answers))
+        section_attempt.score = score
       else:
-        objective_score = _pte_objective_score(correct_count, total_objective)
-        objective_feedback = (
-          f"Benar {correct_count} dari {total_objective} item objektif. "
-          f"Estimasi skor PTE objektif: {objective_score}/90."
-        )
-      score_parts.append(objective_score)
-    else:
-      objective_feedback = None
+        section_attempt.score = None
 
-    if ai_scored_answers:
-      ai_average = sum(ans.score for ans in ai_scored_answers) / len(ai_scored_answers)
-      score_parts.append(_normalize_overall_score(ai_average, test_type))
-
-    if score_parts:
-      section_attempt.score = _normalize_overall_score(sum(score_parts) / len(score_parts), test_type)
-      if not unresolved_answers:
+      if section_attempt.score is not None and not unresolved_answers:
         section_attempt.status = "COMPLETED"
-        if objective_feedback and ai_scored_answers:
-          section_attempt.feedback = f"{objective_feedback} Item subjektif selesai dinilai AI."
-        elif objective_feedback:
-          section_attempt.feedback = objective_feedback
-        else:
-          section_attempt.feedback = "Selesai dinilai oleh AI."
+        section_attempt.feedback = "Selesai dinilai oleh AI."
     else:
-      section_attempt.score = None
+      # PTE: setiap item diberi bobot setara pada skala 10-90 (termasuk partial credit objektif)
+      pte_item_scores: list[Decimal] = []
+      exact_correct = 0
+      for ans in objective_answers:
+        if ans.is_correct is True:
+          exact_correct += 1
+        credit = _resolve_objective_credit(ans)
+        pte_item_scores.append(pte_item_score_from_credit(credit))
+
+      for ans in ai_scored_answers:
+        pte_item_scores.append(round_pte_score(Decimal(str(ans.score))))
+
+      if pte_item_scores:
+        avg_pte = sum(pte_item_scores, Decimal("0")) / Decimal(len(pte_item_scores))
+        section_attempt.score = round_pte_score(avg_pte)
+        if not unresolved_answers:
+          section_attempt.status = "COMPLETED"
+          if objective_answers and ai_scored_answers:
+            section_attempt.feedback = (
+              f"Benar penuh {exact_correct}/{len(objective_answers)} item objektif "
+              f"dan {len(ai_scored_answers)} item subjektif selesai dinilai AI "
+              f"(skor sesi {section_attempt.score}/90)."
+            )
+          elif objective_answers:
+            section_attempt.feedback = (
+              f"Benar penuh {exact_correct}/{len(objective_answers)} item objektif "
+              f"(termasuk kredit parsial PTE, skor sesi {section_attempt.score}/90)."
+            )
+          else:
+            section_attempt.feedback = f"Selesai dinilai oleh AI (skor sesi {section_attempt.score}/90)."
+      else:
+        section_attempt.score = None
 
     await section_attempt.save()
     if section_attempt.score is not None:
@@ -524,16 +478,15 @@ async def calculate_overall_score(attempt_id: int):
   if not section_scores:
     return
 
-  overall = sum(section_scores) / len(section_scores)
-  attempt.overall_score = _normalize_overall_score(overall, test_type)
+  overall = sum(section_scores, Decimal("0")) / Decimal(len(section_scores))
+  attempt.overall_score = normalize_exam_score(overall, test_type)
 
   if pending_ai_grading:
     attempt.status = "GRADING"
   else:
     attempt.status = "COMPLETED"
-    from datetime import datetime
-
-    attempt.completed_at = datetime.now()
+    if attempt.completed_at is None:
+      attempt.completed_at = datetime.now()
 
   attempt.ai_feedback = _build_attempt_feedback_summary(attempt, test_type, pending_ai_grading)
   await attempt.save()

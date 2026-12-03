@@ -1,15 +1,18 @@
-﻿from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from fastapi_jwt import JwtAuthorizationCredentials
+from pydantic import BaseModel
 
 from app.controllers.mock_test_controller import (
     finish_mock_test,
     get_available_mock_tests,
     get_mock_test_attempt,
     get_mock_test_results,
+    get_mock_test_settings,
     get_user_mock_test_history,
     start_mock_test,
     submit_question_answer,
     sync_mock_test_timer,
+    update_mock_test_settings,
 )
 from app.controllers.mock_test_generator_controller import (
     enqueue_mock_test_generation,
@@ -18,6 +21,25 @@ from app.controllers.mock_test_generator_controller import (
 from app.dependencies import require_authenticated_user
 
 router = APIRouter(prefix="/mock-tests", tags=["Mock Tests"])
+
+
+class MockTestSettingsUpdateBody(BaseModel):
+    strict_navigation: bool
+
+
+@router.get("/settings")
+async def get_mock_test_settings_route(
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await get_mock_test_settings(auth_user)
+
+
+@router.put("/settings")
+async def update_mock_test_settings_route(
+    payload: MockTestSettingsUpdateBody,
+    auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
+):
+    return await update_mock_test_settings(payload.strict_navigation, auth_user)
 
 
 @router.post("/generate")
@@ -77,6 +99,7 @@ async def sync_mock_test_timer_route(
     section_type: str = Form(...),
     question_id: int | None = Form(None),
     remaining_seconds: int = Form(...),
+    paused: bool = Form(False),
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
     return await sync_mock_test_timer(
@@ -85,6 +108,7 @@ async def sync_mock_test_timer_route(
         question_id=question_id,
         remaining_seconds=remaining_seconds,
         auth_user=auth_user,
+        paused=paused,
     )
 
 
@@ -110,9 +134,10 @@ async def submit_question_answer_route(
 @router.post("/attempts/{attempt_id}/finish")
 async def finish_mock_test_route(
     attempt_id: int,
+    background_tasks: BackgroundTasks,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await finish_mock_test(attempt_id, auth_user)
+    return await finish_mock_test(attempt_id, auth_user, background_tasks)
 
 
 @router.get("/attempts/{attempt_id}/results")

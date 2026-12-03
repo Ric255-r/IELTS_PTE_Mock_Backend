@@ -22,6 +22,8 @@ class UserAnswers(AuditableModel):
     # Penilaian per soal oleh AI (Writing/Speaking)
     score = fields.DecimalField(max_digits=5, decimal_places=2, null=True)
     ai_feedback = fields.TextField(null=True)
+    # Opsi: 'NOT_REQUIRED', 'PENDING', 'GRADING', 'GRADED', 'FAILED'
+    grading_status = fields.CharField(max_length=20, default="NOT_REQUIRED")
     
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
