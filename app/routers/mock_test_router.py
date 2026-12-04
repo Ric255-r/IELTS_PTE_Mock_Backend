@@ -79,9 +79,10 @@ async def get_user_mock_test_history_route(
 async def start_mock_test_route(
     id: int,
     request: Request,
+    restart: bool = False,
     auth_user: JwtAuthorizationCredentials = Depends(require_authenticated_user),
 ):
-    return await start_mock_test(id, auth_user, request)
+    return await start_mock_test(id, auth_user, request, restart=restart)
 
 
 @router.get("/attempts/{attempt_id}")

@@ -112,7 +112,10 @@ async def get_user_mock_test_history(auth_user: JwtAuthorizationCredentials) -> 
 
 
 async def start_mock_test(
-  mock_test_id: int, auth_user: JwtAuthorizationCredentials, request: Request
+  mock_test_id: int,
+  auth_user: JwtAuthorizationCredentials,
+  request: Request,
+  restart: bool = False,
 ) -> dict:
   subject = token_subject(auth_user)
   user_id = subject.get("id")
@@ -121,11 +124,16 @@ async def start_mock_test(
   existing_attempt = await MockTestAttempts.filter(
     user_id=user_id, mock_test_id=mock_test.id, status="IN_PROGRESS"
   ).first()
+  was_restarted = False
   if existing_attempt:
-    await _ensure_section_attempts(existing_attempt.id, mock_test.id)
-    await _activate_resumed_timer(existing_attempt.id, mock_test.id)
-    data = await _serialize_attempt_workspace(existing_attempt.id, request)
-    return {"status": "success", "message": "Sesi simulasi dilanjutkan", "data": data}
+    if restart:
+      await existing_attempt.delete()
+      was_restarted = True
+    else:
+      await _ensure_section_attempts(existing_attempt.id, mock_test.id)
+      await _activate_resumed_timer(existing_attempt.id, mock_test.id)
+      data = await _serialize_attempt_workspace(existing_attempt.id, request)
+      return {"status": "success", "message": "Sesi simulasi dilanjutkan", "data": data}
 
   attempt = await MockTestAttempts.create(
     user_id=user_id, mock_test_id=mock_test.id, status="IN_PROGRESS"
@@ -133,7 +141,8 @@ async def start_mock_test(
   await _ensure_section_attempts(attempt.id, mock_test.id)
   await _initialize_attempt_timer(attempt.id, mock_test.id)
   data = await _serialize_attempt_workspace(attempt.id, request)
-  return {"status": "success", "message": "Sesi simulasi dimulai", "data": data}
+  message = "Sesi simulasi dimulai ulang dari awal" if was_restarted else "Sesi simulasi dimulai"
+  return {"status": "success", "message": message, "data": data}
 
 
 async def get_mock_test_attempt(
