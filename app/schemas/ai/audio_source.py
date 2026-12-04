@@ -1,19 +1,87 @@
+import re
+
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class SpeakerProfile(BaseModel):
+  name: str = Field(min_length=1, max_length=60)
+  gender: str = Field(default="female")
+  accent: str | None = Field(default=None, max_length=40)
+
+  @field_validator("name")
+  @classmethod
+  def clean_name(cls, value: str) -> str:
+    return " ".join(value.split()).strip()
+
+  @field_validator("gender", mode="before")
+  @classmethod
+  def normalize_gender(cls, value: object) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in {"m", "man", "male", "boy", "pria", "laki-laki"}:
+      return "male"
+    return "female"
+
+
+class DialogueTurn(BaseModel):
+  speaker: str = Field(min_length=1, max_length=60)
+  text: str = Field(min_length=1)
+
+  @field_validator("speaker", "text")
+  @classmethod
+  def clean_text(cls, value: str) -> str:
+    return " ".join(value.split()).strip()
 
 
 class ListeningScriptPart(BaseModel):
   part_number: int = Field(ge=1, le=4)
   title: str = Field(min_length=4, max_length=180)
   context: str = Field(min_length=6, max_length=350)
-  transcript: str = Field(min_length=350)
+  speakers: list[SpeakerProfile] = Field(default_factory=list)
+  turns: list[DialogueTurn] = Field(default_factory=list)
+  transcript: str = Field(default="")
 
-  @field_validator("transcript")
-  @classmethod
-  def validate_part_word_count(cls, value: str) -> str:
-    words = value.split()
-    if len(words) < 90 or len(words) > 750:
-      raise ValueError("Each listening part transcript must be between 90 and 750 words")
-    return value.strip()
+  @model_validator(mode="after")
+  def normalize_part_dialogue(self):
+    if self.turns:
+      cleaned_turns: list[DialogueTurn] = []
+      for turn in self.turns:
+        prefix_re = re.compile(
+          rf"^{re.escape(turn.speaker)}\s*:\s*", flags=re.IGNORECASE
+        )
+        cleaned_spoken = prefix_re.sub("", turn.text).strip()
+        if cleaned_spoken:
+          cleaned_turns.append(DialogueTurn(speaker=turn.speaker, text=cleaned_spoken))
+      self.turns = cleaned_turns
+
+      if not self.speakers:
+        seen_names: list[str] = []
+        for turn in self.turns:
+          if turn.speaker not in seen_names:
+            seen_names.append(turn.speaker)
+        self.speakers = [
+          SpeakerProfile(
+            name=name,
+            gender="female" if idx % 2 == 0 else "male",
+          )
+          for idx, name in enumerate(seen_names)
+        ]
+
+      if not self.transcript.strip():
+        self.transcript = "\n".join(
+          f"{turn.speaker}: {turn.text}" for turn in self.turns
+        )
+
+    self.transcript = self.transcript.strip()
+    spoken_word_count = (
+      sum(len(turn.text.split()) for turn in self.turns)
+      if self.turns
+      else len(self.transcript.split())
+    )
+    if spoken_word_count < 90 or spoken_word_count > 750:
+      raise ValueError(
+        "Each listening part transcript must be between 90 and 750 words"
+      )
+    return self
 
 
 class GeneratedListeningScript(BaseModel):
