@@ -1,7 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
-from uuid import uuid4
 
 from fastapi import HTTPException
 
@@ -10,6 +9,7 @@ from app.models import AudioSources
 from app.prompts.audio_source import build_generated_listening_script_prompt
 from app.schemas.ai.audio_source import GeneratedListeningScript
 from app.services.ai.service import AIService
+from app.services.audio.tts_synthesizer import synthesize_multi_speaker_mp3
 
 try:
   import edge_tts
@@ -60,14 +60,24 @@ class GeneratedTTSAudioProvider(AudioProvider):
     script = await self._generate_script(request)
     voice = self._select_voice(script.accent or request.accent)
     audio_url: str | None = None
+    speaker_voices: dict[str, str] = {}
 
     if request.render_full_audio:
-      filename = f"listening_{uuid4().hex}.mp3"
-      output_path = self.storage_dir / filename
-      self.storage_dir.mkdir(parents=True, exist_ok=True)
-      communicate = edge_tts.Communicate(script.transcript, voice=voice)
-      await communicate.save(str(output_path))
-      audio_url = f"/storage/listening_generated/{filename}"
+      all_speakers: list[dict] = []
+      all_turns: list[dict] = []
+      for part in script.parts:
+        for spk in part.speakers:
+          all_speakers.append(spk.model_dump())
+        for turn in part.turns:
+          all_turns.append(turn.model_dump())
+
+      audio_url, speaker_voices = await synthesize_multi_speaker_mp3(
+        script.transcript,
+        turns=all_turns or None,
+        speakers=all_speakers or None,
+        default_voice=voice,
+        default_accent=script.accent or request.accent,
+      )
 
     structured_parts = [part.model_dump() for part in script.parts] if script.parts else []
 
@@ -87,6 +97,7 @@ class GeneratedTTSAudioProvider(AudioProvider):
       license="Generated original content for this application",
       metadata={
         "voice": voice,
+        "speaker_voices": speaker_voices,
         "speaker_notes": script.speaker_notes,
         "generation_difficulty": request.difficulty,
         "generated_by": "GeneratedTTSAudioProvider",

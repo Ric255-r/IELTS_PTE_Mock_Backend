@@ -1,14 +1,9 @@
-import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
 import logging
 import re
 from typing import Any
-from uuid import uuid4
 
-import requests
-
-from app.core.config import BASE_DIR
 from app.models import (
   AudioSources,
   MockTests,
@@ -37,6 +32,11 @@ from app.schemas.ai.pte_generation import (
 )
 from app.services.ai.service import AIService
 from app.services.audio import AudioRecommendationRequest, AudioRecommendationService
+from app.services.audio.tts_synthesizer import (
+  parse_turns_from_transcript,
+  synthesize_multi_speaker_mp3,
+  synthesize_tts_mp3,
+)
 from app.services.visuals import VisualRenderService
 
 try:
@@ -146,13 +146,25 @@ def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]
   if isinstance(raw_parts, list) and len(raw_parts) == 4:
     valid_parts = []
     for idx, item in enumerate(raw_parts, start=1):
-      if isinstance(item, dict) and str(item.get("transcript") or "").strip():
+      if isinstance(item, dict) and (
+        str(item.get("transcript") or "").strip() or item.get("turns")
+      ):
+        raw_turns = item.get("turns") if isinstance(item.get("turns"), list) else []
+        transcript_text = str(item.get("transcript") or "").strip()
+        if not transcript_text and raw_turns:
+          transcript_text = "\n".join(
+            f"{t.get('speaker', 'Speaker')}: {t.get('text', '')}".strip()
+            for t in raw_turns
+            if isinstance(t, dict) and str(t.get("text") or "").strip()
+          )
         valid_parts.append(
           {
             "part_number": int(item.get("part_number") or idx),
             "title": str(item.get("title") or f"Part {idx}"),
             "context": str(item.get("context") or f"Listening Part {idx}"),
-            "transcript": str(item["transcript"]).strip(),
+            "speakers": list(item.get("speakers") or []),
+            "turns": list(raw_turns),
+            "transcript": transcript_text,
           }
         )
     if len(valid_parts) == 4:
@@ -172,6 +184,8 @@ def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]
             "part_number": idx + 1,
             "title": matches[idx].group(0).strip() or f"Part {idx + 1}",
             "context": f"Section {idx + 1} of {audio_source.title}",
+            "speakers": [],
+            "turns": [],
             "transcript": segment,
           }
         )
@@ -184,92 +198,18 @@ def _extract_listening_parts(audio_source: AudioSources) -> list[dict[str, Any]]
       "part_number": idx + 1,
       "title": f"Part {idx + 1}",
       "context": f"Part {idx + 1} - {audio_source.topic or 'Academic English'}",
+      "speakers": [],
+      "turns": [],
       "transcript": chunks[idx],
     }
     for idx in range(4)
   ]
 
 
-def _chunk_tts_text(text: str, max_chars: int = 180) -> list[str]:
-  cleaned = " ".join((text or "").split())
-  if not cleaned:
-    return []
-  chunks: list[str] = []
-  current: list[str] = []
-  current_len = 0
-  for word in cleaned.split(" "):
-    add_len = len(word) + (1 if current else 0)
-    if current and current_len + add_len > max_chars:
-      chunks.append(" ".join(current))
-      current = [word]
-      current_len = len(word)
-    else:
-      current.append(word)
-      current_len += add_len
-  if current:
-    chunks.append(" ".join(current))
-  return chunks
-
-
-def _google_tts_save_sync(transcript: str, output_path: Any, voice: str) -> bool:
-  tld = "com"
-  voice_lower = (voice or "").lower()
-  if "en-gb" in voice_lower:
-    tld = "co.uk"
-  elif "en-au" in voice_lower:
-    tld = "com.au"
-  elif "en-ca" in voice_lower:
-    tld = "ca"
-
-  chunks = _chunk_tts_text(transcript, max_chars=180)
-  if not chunks:
-    return False
-
-  url = f"https://translate.google.{tld}/translate_tts"
-  audio_bytes = bytearray()
-  headers = {"User-Agent": "Mozilla/5.0"}
-  for chunk in chunks:
-    resp = requests.get(
-      url,
-      params={"ie": "UTF-8", "client": "tw-ob", "tl": "en", "q": chunk},
-      headers=headers,
-      timeout=15,
-    )
-    if resp.status_code != 200 or not resp.content:
-      return False
-    audio_bytes.extend(resp.content)
-
-  if not audio_bytes:
-    return False
-  with open(output_path, "wb") as f:
-    f.write(audio_bytes)
-  return True
-
-
 async def _synthesize_tts_mp3(
   transcript: str, voice: str = "en-US-JennyNeural"
 ) -> str | None:
-  storage_dir = BASE_DIR / "storage" / "listening_generated"
-  storage_dir.mkdir(parents=True, exist_ok=True)
-  filename = f"listening_seg_{uuid4().hex}.mp3"
-  output_path = storage_dir / filename
-
-  if edge_tts is not None:
-    try:
-      communicate = edge_tts.Communicate(transcript, voice=voice)
-      await communicate.save(str(output_path))
-      if output_path.exists() and output_path.stat().st_size > 0:
-        return f"/storage/listening_generated/{filename}"
-    except Exception as exc:
-      logger.warning("edge-tts failed (%s); falling back to HTTP TTS.", exc)
-
-  try:
-    ok = await asyncio.to_thread(_google_tts_save_sync, transcript, output_path, voice)
-    if ok:
-      return f"/storage/listening_generated/{filename}"
-  except Exception as exc:
-    logger.error("Fallback HTTP TTS also failed: %s", exc)
-  return None
+  return await synthesize_tts_mp3(transcript, voice=voice)
 
 
 async def _create_tts_audio_source(
@@ -278,12 +218,35 @@ async def _create_tts_audio_source(
   title: str,
   transcript: str,
   metadata: dict[str, Any],
+  speakers: list[dict[str, Any]] | None = None,
+  turns: list[dict[str, Any]] | None = None,
+  part_number: int = 1,
 ) -> AudioSources:
   voice = str((base_source.metadata or {}).get("voice") or "en-US-JennyNeural")
   spoken_text = (transcript or base_source.transcript or title).strip()
-  audio_url = (
-    await _synthesize_tts_mp3(spoken_text, voice=voice) or base_source.audio_url
+  speaker_voices: dict[str, str] = {}
+
+  parsed_speakers, parsed_turns = (
+    ([], []) if turns else parse_turns_from_transcript(spoken_text)
   )
+  effective_turns = turns or parsed_turns
+  effective_speakers = speakers or parsed_speakers
+
+  if effective_turns or effective_speakers:
+    audio_url, speaker_voices = await synthesize_multi_speaker_mp3(
+      spoken_text,
+      turns=effective_turns or None,
+      speakers=effective_speakers or None,
+      default_voice=voice,
+      default_accent=base_source.accent,
+      part_offset=max(0, part_number - 1),
+    )
+    if not audio_url:
+      audio_url = base_source.audio_url
+  else:
+    audio_url = (
+      await _synthesize_tts_mp3(spoken_text, voice=voice) or base_source.audio_url
+    )
 
   duration_seconds = max(8, int((len(spoken_text.split()) / 135) * 60))
   return await AudioSources.create(
@@ -303,6 +266,7 @@ async def _create_tts_audio_source(
     metadata={
       **(base_source.metadata or {}),
       **metadata,
+      "speaker_voices": speaker_voices,
       "parent_audio_source_id": base_source.id,
     },
     is_active=True,
@@ -319,7 +283,17 @@ async def _create_standalone_pte_audio_source(
   voice: str = "en-US-JennyNeural",
 ) -> AudioSources:
   spoken_text = transcript.strip()
-  audio_url = await _synthesize_tts_mp3(spoken_text, voice=voice)
+  speaker_voices: dict[str, str] = {}
+  parsed_speakers, parsed_turns = parse_turns_from_transcript(spoken_text)
+  if parsed_turns:
+    audio_url, speaker_voices = await synthesize_multi_speaker_mp3(
+      spoken_text,
+      turns=parsed_turns,
+      speakers=parsed_speakers,
+      default_voice=voice,
+    )
+  else:
+    audio_url = await _synthesize_tts_mp3(spoken_text, voice=voice)
   if edge_tts is not None and not audio_url:
     raise SectionGenerationError(f"Failed to synthesize TTS audio for {title}")
 
@@ -340,6 +314,7 @@ async def _create_standalone_pte_audio_source(
     license="Generated original content for this application",
     metadata={
       "voice": voice,
+      "speaker_voices": speaker_voices,
       "generation_difficulty": difficulty,
       **metadata,
     },
@@ -476,6 +451,9 @@ class ListeningGenerator(BaseSectionGenerator):
         audio_source,
         title=f"{audio_source.title} - Part {p_num}",
         transcript=p_transcript,
+        speakers=part_info.get("speakers") or None,
+        turns=part_info.get("turns") or None,
+        part_number=p_num,
         metadata={"segment_type": "IELTS_LISTENING_PART", "part_number": p_num},
       )
 
